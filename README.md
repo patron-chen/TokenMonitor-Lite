@@ -89,7 +89,7 @@ Codex 常规额度、Banked Reset 和 DeepSeek 的外网请求各自等待最多
 
 ### GitHub 发布
 
-同步 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的应用版本并提交。推送与版本匹配的 `v` 标签后，Actions 会在 Windows x64 上执行检查和打包，将 `Token-Monitor-Lite-<版本>-win-x64.zip` 和含版本号、ZIP SHA-256 的 `update.json` 上传到对应的 GitHub Release。
+同步 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的应用版本并提交（可运行根目录的 `bump-version.bat` 一键更新）。推送与版本匹配的 `v` 标签后，Actions 会在 Windows x64 上执行检查和打包，将 `Token-Monitor-Lite-<版本>-win-x64.zip` 和含版本号、ZIP SHA-256 的 `update.json` 上传到对应的 GitHub Release。
 
 ```powershell
 git tag -a v0.1.19 -m "Token Monitor Lite 0.1.19"
