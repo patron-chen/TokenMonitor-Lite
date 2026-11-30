@@ -1,8 +1,8 @@
 {
-  "version": "4.23.0",
+  "version": "4.23.1",
   "releaseRepo": "Javis603/tokscale",
-  "releaseTag": "token-monitor-648cc594",
-  "commit": "648cc594b86f4843c3f35905f73b569e82fbfff0",
+  "releaseTag": "token-monitor-44c18b0b",
+  "commit": "44c18b0b26eb27846f2d276cc3d4147b9f8d03ab",
   "asset": "tokscale-win32-x64.exe",
-  "sha256": "215638a8d33343a8888fcf40657953e9721572e0266d9bd92c3d5fbb4ee75ceb"
+  "sha256": "2c8532173ae5084bfec4cb5af8dab470b8d34c24ff9f7843012d5b6db815d46e"
 }
