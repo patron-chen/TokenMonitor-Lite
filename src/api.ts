@@ -20,6 +20,7 @@ export interface Preferences
 {
   language: Language;
   statisticsRange: StatisticsRange;
+  homeSessionCount: number;
   collection: { cadence: Cadence; tools: ToolSelection };
   quotas: { refreshMinutes: number; tools: ToolSelection };
   autoUpdate: boolean;
@@ -58,9 +59,12 @@ export interface CollectionStatus
   sources: { tool: ToolId; tokens: number | null; roots: { path: string; exists: boolean }[] }[];
 }
 
+export const maxHomeSessionCount = 20;
+
 export const defaultPreferences: Preferences = {
   language: 'system',
   statisticsRange: 'last30',
+  homeSessionCount: 5,
   collection: { cadence: 'live', tools: { codex: true, antigravity: true, dsh: true } },
   quotas: { refreshMinutes: 2, tools: { codex: true, antigravity: true, dsh: true } },
   autoUpdate: true

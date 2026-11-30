@@ -151,7 +151,11 @@ impl Engine
 
     pub fn sessions(&self, period: Period, tool: Option<&str>, query: &str, page: u32, preview: bool) -> rusqlite::Result<SessionPage>
     {
-        let limit = if preview { 5 } else { PAGE_SIZE };
+        let limit = if preview { u32::from(self.preferences.get().home_session_count) } else { PAGE_SIZE };
+        if limit == 0
+        {
+            return Ok(SessionPage::default());
+        }
         let mut page = self.cache.sessions(period, &self.scope_key(&current_span(period)), tool, query, page, limit)?;
         session_metadata::enrich(&self.sources, &mut page.rows);
         Ok(page)

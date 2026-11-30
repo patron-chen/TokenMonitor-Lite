@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { toolIds } from './api';
+  import { maxHomeSessionCount, toolIds } from './api';
   import type { Snippet } from 'svelte';
   import type { Appearance, Backdrop, Cadence, CollectionStatus, Language, Preferences, SettingsSection, StatisticsRange, ToolId } from './api';
   import { compact, icons, local, number, statisticsRangeLabels, time, toolInfo } from './display';
@@ -58,6 +58,8 @@
     }
   });
   let expandedTool = $state<ToolId | null>(null);
+  let homeSessionDraft = $state<number | null>(null);
+  let homeSessionCount = $derived(homeSessionDraft ?? preferences.homeSessionCount);
   let tracked = $derived(toolIds.filter(tool => preferences.collection.tools[tool]).length);
   let enabledQuotas = $derived(toolIds.filter(tool => preferences.quotas.tools[tool]).length);
   let collecting = $derived(!!collection?.scanning);
@@ -171,6 +173,22 @@
               }}>
                 {#each [100, 110, 120] as size (size)}<option value={size}>{sizes[size]}</option>{/each}
               </select>
+            </div>
+            <div class="settings-item">
+              <label for="home-session-count">{local('Home sessions', '首页会话条数')}</label>
+              <b>{homeSessionCount === 0 ? local('Hidden', '隐藏') : local(`${homeSessionCount}`, `${homeSessionCount} 条`)}</b>
+              <input class="settings-range" id="home-session-count" type="range" min="0" max={maxHomeSessionCount} step="1"
+                value={homeSessionCount} disabled={busy.settings} aria-describedby="home-session-count-note"
+                aria-valuetext={homeSessionCount === 0 ? local('Hidden', '隐藏') : local(`${homeSessionCount} sessions`, `${homeSessionCount} 条`)}
+                oninput={event => { homeSessionDraft = Number(event.currentTarget.value); }}
+                onchange={event => {
+                  const next = Number(event.currentTarget.value);
+                  homeSessionDraft = null;
+                  setPreferences({ ...preferences, homeSessionCount: next });
+                }} />
+              <p id="home-session-count-note" class="settings-note">
+                {local('Number of recent sessions shown on Home. Set to 0 to hide the section.', '首页展示的最近会话条数，设为 0 可隐藏会话栏。')}
+              </p>
             </div>
             <div class="settings-item settings-fact">
               <span>{local('Window backdrop', '窗口材质')}</span>

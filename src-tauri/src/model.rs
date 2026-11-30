@@ -28,11 +28,6 @@ impl Period
             Self::AllTime => "allTime",
         }
     }
-
-    pub fn has_sessions(self) -> bool
-    {
-        matches!(self, Self::Today | Self::Month | Self::AllTime)
-    }
 }
 
 pub fn system_zone() -> Tz

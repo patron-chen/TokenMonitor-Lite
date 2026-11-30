@@ -76,7 +76,6 @@
   let filterEnd = $state(true);
   let periodSlot = $derived(route.period === 'today' ? 0 : (route.period === 'allTime' ? 2 : 1));
   let middlePeriod = $derived<'month' | StatisticsRange>(route.view === 'sessions' ? 'month' : preferences.statisticsRange);
-  let hasSessions = $derived(route.period === 'today' || route.period === 'month' || route.period === 'allTime');
   let maxSession = $derived(Math.max(1, ...sessions.rows.map(row => row.usage.tokens)));
   let maxExchange = $derived(Math.max(1, ...(detail?.exchanges.map(exchange => exchange.tokens) ?? [])));
   let activeTool = $derived(summary?.tools.find(row => row.key === route.expanded));
@@ -170,7 +169,6 @@
       {
         route = { ...initial, ...previous.view };
         if (periodSlot === 1) route.period = middlePeriod;
-        if (!hasSessions) route.selection = null;
       }
       backdrop = previous.backdrop;
       appearance = previous.appearance;
@@ -350,6 +348,16 @@
         void refreshScreen();
         if (!settingsOpen) loadViewExtras();
       }
+      else if (next.homeSessionCount !== previous.homeSessionCount && route.view === 'home' && !route.selection)
+      {
+        if (next.homeSessionCount <= 0)
+        {
+          // Invalidate any in-flight preview request before hiding the section.
+          listRequest++;
+          sessions = emptySessions;
+        }
+        else void loadSessions();
+      }
       if (settingsOpen && settingsSection === 'collection') void loadCollection();
       if (quotaVisible && toolIds.some(tool => next.quotas.tools[tool] !== previous.quotas.tools[tool]))
       {
@@ -420,7 +428,7 @@
       summary = data;
       error = null;
       if (fromUpdate && !changed) return;
-      if (route.selection && hasSessions) await loadDetail(fromUpdate);
+      if (route.selection) await loadDetail(fromUpdate);
       else if (route.view === 'home' || route.view === 'sessions') await loadSessions();
     }
     catch
@@ -432,12 +440,12 @@
   async function loadSessions()
   {
     const request = ++listRequest;
-    if (!hasSessions)
+    const home = route.view === 'home';
+    if (home && preferences.homeSessionCount <= 0)
     {
       sessions = emptySessions;
       return;
     }
-    const home = route.view === 'home';
     const period = route.period;
     const data = await backend.sessions(period, home ? null : route.tool, home ? '' : route.query, home ? 0 : route.page, home);
     if (request !== listRequest || period !== route.period) return;
@@ -521,7 +529,6 @@
     summary = null;
     sessions = emptySessions;
     detail = null;
-    if (!hasSessions) route.selection = null;
     resetViewport();
     void remember(rememberImmediately);
     try
@@ -837,7 +844,7 @@
     </div>
     <div class="hero-cost-row">
       <div class="hero-cost" title={local('Estimated API cost', '估算 API 成本')}>{summary?.updatedAt ? cost(summary.usage, true) : '—'}</div>
-      {#if route.view === 'sessions' && !route.selection && hasSessions}
+      {#if route.view === 'sessions' && !route.selection}
         <button class="icon-button search-button" bind:this={searchButton} onclick={toggleSearch}
           aria-expanded={route.searchOpen} aria-label={local('Search sessions', '搜索会话')}>
           <span class="icon" style:--icon={'url(' + icons.search + ')'} aria-hidden="true"></span>
@@ -874,7 +881,7 @@
       </button>
     </div>
   {/if}
-  {#if route.view === 'sessions' && route.searchOpen && !route.selection && hasSessions}
+  {#if route.view === 'sessions' && route.searchOpen && !route.selection}
     <div class="search-field">
       <span class="icon" style:--icon={'url(' + icons.search + ')'} aria-hidden="true"></span>
       <input type="search" bind:this={searchInput} value={route.query} oninput={event => search(event.currentTarget.value)}
@@ -980,14 +987,10 @@
       <BreakdownRows rows={summary.models} toolRows={summary.tools} kind="model" expanded={route.expanded} activate={expand} />
       {#if !summary.models.length}<p class="notice">{local('No recorded usage in this period.', '该周期暂无可读用量。')}</p>{/if}
     {:else if route.view === 'sessions'}
-      {#if !hasSessions}
-        <p class="notice">{local('Sessions are available for DAY, MONTH and TOTAL.', '会话支持今日、本月和全部。')}</p>
-      {:else}
-        {#each sessions.rows as row (sessionKey(row))}
-          <SessionRow {row} maximum={maxSession} open={openSession} {now} />
-        {/each}
-        {#if !sessionCount}<p class="notice">{route.query ? local('No matching sessions.', '没有匹配的会话。') : local('No recorded sessions in this period.', '该周期暂无可读会话。')}</p>{/if}
-      {/if}
+      {#each sessions.rows as row (sessionKey(row))}
+        <SessionRow {row} maximum={maxSession} open={openSession} {now} />
+      {/each}
+      {#if !sessionCount}<p class="notice">{route.query ? local('No matching sessions.', '没有匹配的会话。') : local('No recorded sessions in this period.', '该周期暂无可读会话。')}</p>{/if}
     {:else}
       {#if summary.models.length}
         <section class="home-section">
@@ -1012,12 +1015,12 @@
     {/if}
     {#if !route.selection && route.view === 'home' && (activity || summary?.updatedAt)}
       <HomeHistory data={activity} failed={activityError} />
-      {#if summary?.updatedAt && hasSessions && sessions.rows.length}
+      {#if summary?.updatedAt && preferences.homeSessionCount > 0 && sessions.rows.length}
         <section class="home-section">
           <button class="section-link" onclick={() => chooseView('sessions', true)}>{viewLabel('sessions')}
             <span class="icon" style:--icon={'url(' + icons.sessions + ')'} aria-hidden="true"></span>
           </button>
-          {#each sessions.rows.slice(0, 5) as row (sessionKey(row))}
+          {#each sessions.rows.slice(0, preferences.homeSessionCount) as row (sessionKey(row))}
             <SessionRow {row} maximum={maxSession} open={openSession} {now} preview />
           {/each}
         </section>
@@ -1027,7 +1030,7 @@
 
   {#if route.selection && detail}
     <Pager page={route.detailPage} total={detail.total} change={detailPage} />
-  {:else if route.view === 'sessions' && hasSessions}
+  {:else if route.view === 'sessions'}
     {#if sessions.tools.length > 1}
       <div class="filter" role="group" aria-label={local('Session tools', '按工具筛选')}>
         {#if filterOverflow}<button class="filter-arrow" disabled={filterStart} onclick={() => scrollTools(-1)} aria-label={local('Previous tools', '向左滚动')}>‹</button>{/if}

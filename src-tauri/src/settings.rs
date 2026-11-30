@@ -137,12 +137,16 @@ impl Language
     }
 }
 
+pub const DEFAULT_HOME_SESSION_COUNT: u8 = 5;
+pub const MAX_HOME_SESSION_COUNT: u8 = 20;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences
 {
     pub language: Language,
     pub statistics_range: StatisticsRange,
+    pub home_session_count: u8,
     pub collection: CollectionSettings,
     pub quotas: QuotaSettings,
     pub auto_update: bool,
@@ -154,6 +158,7 @@ impl Default for Preferences
     {
         Self {
             language: Language::default(), statistics_range: StatisticsRange::default(),
+            home_session_count: DEFAULT_HOME_SESSION_COUNT,
             collection: CollectionSettings::default(), quotas: QuotaSettings::default(), auto_update: true,
         }
     }
@@ -176,6 +181,11 @@ impl PreferencesStore
         {
             value.quotas.refresh_minutes = QuotaSettings::default().refresh_minutes;
         }
+        // Clamp out-of-range persisted counts back to the default preview limit.
+        if value.home_session_count > MAX_HOME_SESSION_COUNT
+        {
+            value.home_session_count = DEFAULT_HOME_SESSION_COUNT;
+        }
         Self { file, value: Mutex::new(value) }
     }
 
@@ -189,6 +199,10 @@ impl PreferencesStore
         if ![1, 2, 5, 15, 30].contains(&next.quotas.refresh_minutes)
         {
             return Err("Invalid quota refresh frequency.".into());
+        }
+        if next.home_session_count > MAX_HOME_SESSION_COUNT
+        {
+            return Err("Invalid home session count.".into());
         }
         let mut value = self.value.lock().expect("runtime settings");
         let previous = *value;
@@ -260,5 +274,31 @@ mod tests
             assert_eq!(serialized["statisticsRange"], key);
             assert_eq!(serde_json::from_value::<Preferences>(serialized).unwrap(), settings);
         }
+    }
+
+    #[test]
+    fn home_session_count_defaults_to_five_and_validates_bounds()
+    {
+        assert_eq!(Preferences::default().home_session_count, DEFAULT_HOME_SESSION_COUNT);
+        assert_eq!(serde_json::from_str::<Preferences>(r#"{"language":"en"}"#).unwrap().home_session_count, 5);
+        for count in [0, 5, MAX_HOME_SESSION_COUNT]
+        {
+            let settings = Preferences { home_session_count: count, ..Preferences::default() };
+            let serialized = serde_json::to_value(settings).unwrap();
+            assert_eq!(serialized["homeSessionCount"], count);
+            assert_eq!(serde_json::from_value::<Preferences>(serialized).unwrap(), settings);
+        }
+
+        let dir = std::env::temp_dir().join(format!("token-monitor-lite-settings-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        fs::write(&file, r#"{"homeSessionCount":25}"#).unwrap();
+        let store = PreferencesStore::load(&dir);
+        assert_eq!(store.get().home_session_count, DEFAULT_HOME_SESSION_COUNT);
+        assert!(store.save(Preferences { home_session_count: MAX_HOME_SESSION_COUNT + 1, ..Preferences::default() }).is_err());
+        assert!(store.save(Preferences { home_session_count: 0, ..Preferences::default() }).is_ok());
+        assert_eq!(PreferencesStore::load(&dir).get().home_session_count, 0);
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir(&dir);
     }
 }

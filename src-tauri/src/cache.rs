@@ -431,7 +431,7 @@ fn read_sessions(
     connection: &Connection, period: Period, range_key: &str, tool: Option<&str>, query: &str, page: u32, limit: u32,
 ) -> rusqlite::Result<SessionPage>
 {
-    if !period.has_sessions() || snapshot_time(connection, period, range_key)?.is_none()
+    if limit == 0 || snapshot_time(connection, period, range_key)?.is_none()
     {
         return Ok(SessionPage::default());
     }
@@ -534,5 +534,32 @@ mod tests
         assert_eq!(summary(&db, Period::Today, "today").unwrap().usage.tokens, 12);
         assert_eq!(read_sessions(&db, Period::Today, "today", Some("antigravity"), "PROJECT", 0, PAGE_SIZE).unwrap().total, 0);
         assert_eq!(summary(&db, Period::Today, "tomorrow").unwrap().updated_at, None);
+    }
+
+    #[test]
+    fn sessions_are_readable_across_statistics_range_periods_and_zero_limit()
+    {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CREATE_SCHEMA).unwrap();
+        for period in [Period::Week, Period::Last7, Period::Last30]
+        {
+            let report = serde_json::from_value(json!({
+                "entries": [
+                    {"client":"codex","model":"a","sessionId":"older","input":10},
+                    {"client":"codex","model":"a","sessionId":"newer","input":20}
+                ],
+                "sessions": [
+                    {"client":"codex","sessionId":"older","lastActiveMs":100},
+                    {"client":"codex","sessionId":"newer","lastActiveMs":200}
+                ]
+            })).unwrap();
+            replace_rows(&mut db, period, "range", 300, report, |_| (None, true)).unwrap();
+            let preview = read_sessions(&db, period, "range", None, "", 0, 1).unwrap();
+            assert_eq!((preview.rows.len(), preview.total), (1, 2));
+            assert_eq!(preview.rows[0].id, "newer");
+            let hidden = read_sessions(&db, period, "range", None, "", 0, 0).unwrap();
+            assert!(hidden.rows.is_empty());
+            assert_eq!(hidden.total, 0);
+        }
     }
 }
