@@ -20,6 +20,7 @@ use crate::{
 #[cfg(windows)]
 mod antigravity;
 mod forecast;
+pub(crate) mod reset_forecast;
 pub(crate) mod sampler;
 
 #[cfg(all(windows, test))]
@@ -842,7 +843,7 @@ fn windows_quota(codex_auth: &Path, tools: ToolSelection, trigger: &str, log: &A
 }
 
 #[cfg(windows)]
-fn powershell_json<T: serde::de::DeserializeOwned + Send>(
+pub(super) fn powershell_json<T: serde::de::DeserializeOwned + Send>(
     script: &str, vars: &[(&str, &std::ffi::OsStr)], timeout: Duration, log: &AppLog,
 ) -> Result<T, String>
 {

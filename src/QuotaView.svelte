@@ -1,21 +1,24 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { backend, toolIds } from './api';
-  import type { QuotaBalance, QuotaKey, Quotas, QuotaWindow, ToolQuota, ToolSelection } from './api';
+  import type { CodexResetForecast as CodexResetForecastData, QuotaBalance, QuotaKey, Quotas, QuotaWindow, ToolQuota, ToolSelection } from './api';
   import { apiDollars, compact, local, relativeTime, time, toolInfo } from './display';
   import { isChinese } from './language.svelte';
   import { duration, forecastLabel, quotaGroups, quotaMoney, remainingPercent, reset } from './quota-display';
   import { quotaPopup } from './quota-popup';
   import type { QuotaMetric } from './quota-popup';
+  import CodexResetForecast from './CodexResetForecast.svelte';
   import QuotaBanked from './QuotaBanked.svelte';
 
   interface Props
   {
     data: Quotas | null; loading: boolean; now: number; focusTool: string | null; tracked: ToolSelection; fontScale: number;
+    codexResetForecastEnabled: boolean; codexResetForecast: CodexResetForecastData | null; codexResetForecastBusy: boolean;
     onUpdate: (snapshot: Quotas) => void;
   }
 
-  let { data, loading, now, focusTool, tracked, fontScale, onUpdate }: Props = $props();
+  let { data, loading, now, focusTool, tracked, fontScale,
+    codexResetForecastEnabled, codexResetForecast, codexResetForecastBusy, onUpdate }: Props = $props();
   let providers = $derived(toolIds.flatMap(tool => data?.tools.find(row => row.tool === tool) ?? []));
   let element: HTMLElement | undefined = $state();
   let forecastTip: HTMLDivElement | undefined = $state();
@@ -359,6 +362,9 @@
         </button>
       {/each}
       <QuotaBanked bank={provider.bankedReset} {now} />
+      {#if provider.tool === 'codex' && codexResetForecastEnabled}
+        <CodexResetForecast forecast={codexResetForecast} busy={codexResetForecastBusy} {now} />
+      {/if}
     </article>
   {:else}
     <p class="notice" role="status">{loading ? local('Reading tool quotas…', '正在读取工具额度…') :

@@ -277,6 +277,21 @@
               {#each toolIds as tool (tool)}
                 {#snippet setupDetails()}
                   <p class="settings-note">{quotaSetup[tool].instructions}</p>
+                  {#if tool === 'codex'}
+                    <label class="settings-sub-toggle">
+                      <span class="settings-sub-title">{local('Reset forecast', '重置预测')}</span>
+                      <input class="settings-check" type="checkbox"
+                        checked={preferences.quotas.codexResetForecast} disabled={busy.settings}
+                        onchange={event => setPreferences({
+                          ...preferences,
+                          quotas: { ...preferences.quotas, codexResetForecast: event.currentTarget.checked }
+                        })} />
+                      <span class="settings-note">{local(
+                        'Shows the codex-resets.com reset forecast below Codex limits. This data is not provided by OpenAI.',
+                        '在 Codex 额度下方显示 codex-resets.com 的重置预测。数据并非由 OpenAI 提供。'
+                      )}</span>
+                    </label>
+                  {/if}
                 {/snippet}
                 {@render toolRow('quotas', tool, setupDetails)}
               {/each}

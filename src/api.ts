@@ -22,7 +22,7 @@ export interface Preferences
   statisticsRange: StatisticsRange;
   homeSessionCount: number;
   collection: { cadence: Cadence; tools: ToolSelection };
-  quotas: { refreshMinutes: number; tools: ToolSelection };
+  quotas: { refreshMinutes: number; tools: ToolSelection; codexResetForecast: boolean };
   autoUpdate: boolean;
 }
 
@@ -66,7 +66,7 @@ export const defaultPreferences: Preferences = {
   statisticsRange: 'last30',
   homeSessionCount: 5,
   collection: { cadence: 'live', tools: { codex: true, antigravity: true, dsh: true } },
-  quotas: { refreshMinutes: 2, tools: { codex: true, antigravity: true, dsh: true } },
+  quotas: { refreshMinutes: 2, tools: { codex: true, antigravity: true, dsh: true }, codexResetForecast: false },
   autoUpdate: true
 };
 
@@ -146,6 +146,27 @@ export interface ToolQuota
 }
 
 export interface Quotas { checkedAt: number | null; observedAt: number; tools: ToolQuota[] }
+
+export interface CodexResetForecast
+{
+  status: 'scheduled' | 'active' | 'inactive' | 'unavailable';
+  chancePercent: number | null;
+  predictedAt: string;
+  expiresAt: string;
+  observedAt: string;
+  sourceAuthor: string;
+  scheduledFor?: string;
+  scheduledAnnouncedAt?: string;
+  scheduledResetType?: 'banked' | 'regular' | '';
+  latestResetAt: string;
+  latestResetType: 'banked' | 'regular' | '';
+  checkedAt: string;
+  pageUrl: string;
+  stale?: boolean;
+  error?: string;
+  errorKind?: 'request' | 'invalid-response';
+  retryAfterMs?: number;
+}
 
 export type QuotaKey =
   | { kind: 'window'; tool: ToolId; group: string; minutes: number | null }
@@ -268,7 +289,7 @@ export const backend = {
   detailsReady: () => invoke<void>('details_ready'),
   view: () => invoke<{
     view: ViewState | null; backdrop: Backdrop; appearance: Appearance; preferences: Preferences; cachedQuotas: Quotas | null;
-    cachedActivity: Activity | null; systemLanguage: UiLanguage;
+    cachedCodexResetForecast: CodexResetForecast | null; cachedActivity: Activity | null; systemLanguage: UiLanguage;
   }>('get_view_state'),
   remember: (view: ViewState) => invoke<void>('remember_view', { view }),
   appearance: (appearance: Appearance) => invoke<void>('set_appearance', { appearance }),
@@ -287,6 +308,8 @@ export const backend = {
   summary: (period: Period) => invoke<Summary>('get_summary', { period }),
   activity: (force: boolean) => invoke<Activity>('get_activity', { force }),
   quotas: (mode: QuotaRefresh) => invoke<Quotas>('get_quotas', { mode }),
+  codexResetForecast: (force = false) => invoke<CodexResetForecast | null>('get_codex_reset_forecast', { force }),
+  openCodexResetForecastPage: () => invoke<void>('open_codex_reset_forecast_page'),
   bankedResetPanel: (limitsView: boolean, codexEnabled: boolean, readFailed: boolean, count: number | null, rendered: boolean,
     observedAt: [number | null, number | null]) =>
     invoke<void>('record_banked_reset_panel', { limitsView, codexEnabled, readFailed, count, rendered, observedAt }),

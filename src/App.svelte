@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { backend, defaultPreferences, emptySessions, pageSize, toolIds } from './api';
-  import type { Activity, Appearance, Backdrop, CollectionStatus, Detail, Period,
+  import type { Activity, Appearance, Backdrop, CodexResetForecast, CollectionStatus, Detail, Period,
     Preferences, QuotaRefresh, Quotas, Session, SessionKey, SettingsSection, StatisticsRange, Summary, UiLanguage, View, ViewState } from './api';
   import { cacheHitLabel, callLabel, compact, cost, effortTitle, icons, local, modelIcon, number, requestPerformanceParts,
     sessionActivityParts, sessionKey, sessionModelLabel, sessionTitle, shortSessionTime, splits,
@@ -50,6 +50,10 @@
   let quotaLoading = $state<QuotaRefresh | null>(null);
   let quotaRequest = 0;
   let lastQuotaCheck = $state(0);
+  let codexResetForecast = $state<CodexResetForecast | null>(null);
+  let codexResetForecastBusy = $state(false);
+  let codexResetForecastRequestedAt = 0;
+  let codexResetForecastRequest = 0;
   let now = $state(Date.now());
   let copyResult = $state<{ key: string; copied: boolean } | null>(null);
   let error = $state<[string, string] | null>(null);
@@ -88,6 +92,11 @@
   let shownQuotas = $derived(quotas && {
     ...quotas, tools: quotas.tools.filter(provider => preferences.quotas.tools[provider.tool])
   });
+  let codexResetForecastVisible = $derived(
+    !settingsOpen && !route.selection && route.view === 'limits'
+    && preferences.quotas.tools.codex && preferences.quotas.codexResetForecast
+    && !!shownQuotas?.tools.some(provider => provider.tool === 'codex')
+  );
 
   $effect(() => setLanguage(preferences.language, systemLanguage));
 
@@ -127,6 +136,35 @@
     return () => clearTimeout(timer);
   });
 
+  $effect(() => {
+    if (!ready || !codexResetForecastVisible || codexResetForecastBusy) return;
+    const current = codexResetForecast;
+    if (!current)
+    {
+      void loadCodexResetForecast(false);
+      return;
+    }
+    const nowMs = Date.now();
+    const retryAfter = Number(current.retryAfterMs);
+    const refreshMs = Number.isFinite(retryAfter) && retryAfter > 0
+      ? retryAfter
+      : (current.error ? 30_000 : 15 * 60_000);
+    const checkedAtMs = Date.parse(current.checkedAt || '');
+    const baseMs = Number.isFinite(checkedAtMs) ? checkedAtMs : (codexResetForecastRequestedAt || nowMs);
+    const remainingMs = Math.max(0, baseMs + refreshMs - nowMs);
+    if (remainingMs <= 0)
+    {
+      void loadCodexResetForecast(false);
+      return;
+    }
+    const timer = setTimeout(() =>
+    {
+      now = Date.now();
+      void loadCodexResetForecast(false);
+    }, remainingMs);
+    return () => clearTimeout(timer);
+  });
+
   onMount(() => {
     let disposed = false;
     let unsubscribe: (() => void) | undefined;
@@ -163,7 +201,12 @@
     try
     {
       const previous = await backend.view();
-      preferences = { ...defaultPreferences, ...previous.preferences };
+      preferences = {
+        ...defaultPreferences,
+        ...previous.preferences,
+        collection: { ...defaultPreferences.collection, ...previous.preferences?.collection },
+        quotas: { ...defaultPreferences.quotas, ...previous.preferences?.quotas }
+      };
       systemLanguage = previous.systemLanguage;
       if (previous.view)
       {
@@ -174,6 +217,7 @@
       appearance = previous.appearance;
       activity = previous.cachedActivity ?? null;
       quotas = previous.cachedQuotas ?? null;
+      codexResetForecast = previous.cachedCodexResetForecast ?? null;
       lastQuotaCheck = quotas?.checkedAt ?? 0;
       ready = true;
       loadViewExtras();
@@ -276,6 +320,45 @@
     lastQuotaCheck = data.checkedAt ?? now;
   }
 
+  async function loadCodexResetForecast(force = false)
+  {
+    if (!preferences.quotas.tools.codex || !preferences.quotas.codexResetForecast) return;
+    if (codexResetForecastBusy && !force) return;
+    const request = ++codexResetForecastRequest;
+    codexResetForecastBusy = true;
+    codexResetForecastRequestedAt = Date.now();
+    try
+    {
+      const result = await backend.codexResetForecast(force);
+      if (request !== codexResetForecastRequest) return;
+      codexResetForecast = result;
+      now = Date.now();
+    }
+    catch (cause)
+    {
+      if (request !== codexResetForecastRequest) return;
+      codexResetForecast = {
+        status: 'unavailable',
+        chancePercent: null,
+        predictedAt: '',
+        expiresAt: '',
+        observedAt: '',
+        sourceAuthor: '',
+        latestResetAt: '',
+        latestResetType: '',
+        checkedAt: new Date().toISOString(),
+        pageUrl: 'https://codex-resets.com/',
+        error: cause instanceof Error ? cause.message : 'Request failed',
+        errorKind: 'request',
+        retryAfterMs: 30_000
+      };
+    }
+    finally
+    {
+      if (request === codexResetForecastRequest) codexResetForecastBusy = false;
+    }
+  }
+
   async function loadCollection()
   {
     const request = ++collectionRequest;
@@ -362,6 +445,16 @@
       if (quotaVisible && toolIds.some(tool => next.quotas.tools[tool] !== previous.quotas.tools[tool]))
       {
         void loadQuotas('panel');
+      }
+      const prevForecast = previous.quotas.tools.codex && previous.quotas.codexResetForecast;
+      const nextForecast = next.quotas.tools.codex && next.quotas.codexResetForecast;
+      if (prevForecast !== nextForecast)
+      {
+        codexResetForecastRequest++;
+        codexResetForecastBusy = false;
+        codexResetForecast = null;
+        codexResetForecastRequestedAt = 0;
+        if (nextForecast) void loadCodexResetForecast(true);
       }
     }
     catch
@@ -770,6 +863,7 @@
   {
     // Start quota requests from every view, independently of the local usage scan.
     void loadQuotas('manual');
+    if (codexResetForecastVisible) void loadCodexResetForecast(true);
     try
     {
       await backend.refresh(route.period);
@@ -973,7 +1067,9 @@
       {#if !error && !summary?.failure}<p class="notice" role="status">{local('Reading local usage…', '正在读取本地用量…')}</p>{/if}
     {:else if route.view === 'limits'}
       <QuotaView data={shownQuotas} loading={!!quotaLoading} {now} focusTool={route.expanded}
-        tracked={preferences.collection.tools} fontScale={appearance.fontScale} onUpdate={applyQuotas} />
+        tracked={preferences.collection.tools} fontScale={appearance.fontScale}
+        codexResetForecastEnabled={preferences.quotas.codexResetForecast}
+        {codexResetForecast} {codexResetForecastBusy} onUpdate={applyQuotas} />
     {:else if route.view === 'tools'}
       <BreakdownRows rows={summary.tools} kind="tool" mode={route.toolMode} expanded={route.expanded} activate={expand} />
       {#if antigravityWithoutUsage}

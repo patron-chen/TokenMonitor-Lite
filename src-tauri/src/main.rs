@@ -35,6 +35,7 @@ use engine::{current_span, CollectionStatus, Engine, Interaction, Update};
 use model::{Activity, Period, SessionPage, Summary};
 use popover::Popover;
 use quota::{QuotaCache, QuotaRefresh, Quotas};
+use quota::reset_forecast::{self, CodexResetForecast, CodexResetForecastCache};
 use quota::sampler::Sampler;
 use quota_history::{HistoryPreview, QuotaKey};
 use settings::{Language, Preferences, PreferencesStore};
@@ -231,10 +232,14 @@ fn close_if_blurred(owner: &Window)
 
 #[tauri::command]
 fn get_view_state(
-    memory: State<'_, WindowMemory>, quotas: State<'_, Arc<QuotaCache>>, store: State<'_, Arc<PreferencesStore>>,
+    memory: State<'_, WindowMemory>, quotas: State<'_, Arc<QuotaCache>>,
+    reset_forecast: State<'_, Arc<CodexResetForecastCache>>, store: State<'_, Arc<PreferencesStore>>,
 ) -> Value
 {
     let preferences = store.get();
+    let cached_reset_forecast = (preferences.quotas.tools.codex && preferences.quotas.codex_reset_forecast)
+        .then(|| reset_forecast.cached())
+        .flatten();
     json!({
         "view": memory.view.lock().expect("view state").clone(),
         "backdrop": memory.backdrop.lock().expect("window material").unwrap_or_default(),
@@ -243,6 +248,7 @@ fn get_view_state(
         "systemLanguage": Language::System.resolve(),
         "cachedActivity": *memory.cached_activity.lock().expect("cached activity"),
         "cachedQuotas": quotas.cached(preferences.quotas.tools),
+        "cachedCodexResetForecast": cached_reset_forecast,
     })
 }
 
@@ -253,9 +259,15 @@ fn set_preferences(
 ) -> Result<(), String>
 {
     let previous = store.save(preferences)?;
-    if previous.quotas != preferences.quotas || previous.collection.tools != preferences.collection.tools
+    if previous.quotas.tools != preferences.quotas.tools
+        || previous.quotas.refresh_minutes != preferences.quotas.refresh_minutes
+        || previous.collection.tools != preferences.collection.tools
     {
         app.state::<Sampler>().settings_changed();
+    }
+    if !preferences.quotas.tools.codex || !preferences.quotas.codex_reset_forecast
+    {
+        app.state::<Arc<CodexResetForecastCache>>().clear();
     }
     if previous.collection != preferences.collection || previous.quotas.tools.any() != preferences.quotas.tools.any()
     {
@@ -350,6 +362,28 @@ async fn get_quotas(app: AppHandle, mode: QuotaRefresh) -> Result<Quotas, String
         let settings = app.state::<Arc<PreferencesStore>>().get().quotas;
         app.state::<Arc<QuotaCache>>().read(&engine.sources, settings, mode)
     }).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn get_codex_reset_forecast(app: AppHandle, force: bool) -> Result<Option<CodexResetForecast>, String>
+{
+    let quotas = app.state::<Arc<PreferencesStore>>().get().quotas;
+    if !quotas.tools.codex || !quotas.codex_reset_forecast
+    {
+        return Ok(None);
+    }
+    let cache = app.state::<Arc<CodexResetForecastCache>>().inner().clone();
+    let log = app.state::<Arc<AppLog>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || Some(cache.get(force, &log)))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn open_codex_reset_forecast_page(window: WebviewWindow) -> Result<(), &'static str>
+{
+    if window.label() != WINDOW { return Err("Invalid window."); }
+    reset_forecast::open_page()
 }
 
 #[tauri::command]
@@ -485,7 +519,8 @@ fn main()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| open(app, None)))
         .invoke_handler(tauri::generate_handler![
             details_ready, dismiss_window, get_view_state, remember_view, set_appearance, set_preferences, get_collection_status,
-            get_summary, get_activity, get_quotas, record_banked_reset_panel, get_quota_history, reset_quota_forecast,
+            get_summary, get_activity, get_quotas, get_codex_reset_forecast, open_codex_reset_forecast_page,
+            record_banked_reset_panel, get_quota_history, reset_quota_forecast,
             quota_popup::set_quota_popup, quota_popup::report_quota_popup, list_sessions, get_session_detail, refresh,
             updates::update_status, updates::check_updates, updates::download_update, updates::install_update,
             updates::open_update_releases, proxy::get_proxy_settings, proxy::set_proxy_settings
@@ -556,6 +591,7 @@ fn main()
             let chinese = preferences.get().language.resolve() == Language::Chinese;
             let handle = app.handle().clone();
             let quotas = Arc::new(QuotaCache::new(&root, log.clone()));
+            app.manage(Arc::new(CodexResetForecastCache::new()));
             let panel = handle.clone();
             let display_cache = quotas.clone();
             let display_preferences = preferences.clone();

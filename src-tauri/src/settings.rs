@@ -89,11 +89,15 @@ pub struct QuotaSettings
 {
     pub tools: ToolSelection,
     pub refresh_minutes: u8,
+    pub codex_reset_forecast: bool,
 }
 
 impl Default for QuotaSettings
 {
-    fn default() -> Self { Self { tools: ToolSelection::default(), refresh_minutes: 2 } }
+    fn default() -> Self
+    {
+        Self { tools: ToolSelection::default(), refresh_minutes: 2, codex_reset_forecast: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -231,9 +235,19 @@ mod tests
         assert_eq!(settings.statistics_range, StatisticsRange::Last30);
         assert_eq!(settings.collection, CollectionSettings::default());
         assert_eq!(settings.quotas.refresh_minutes, 2);
+        assert!(!settings.quotas.codex_reset_forecast);
         assert_eq!(settings.quotas.tools.enabled().collect::<Vec<_>>(), ["antigravity", "dsh"]);
         assert_eq!(settings.collection.tools.scope("today".into()), "today");
         assert_eq!(settings.quotas.tools.scope("today".into()), "today|tools:antigravity,dsh");
+    }
+
+    #[test]
+    fn codex_reset_forecast_defaults_off_and_round_trips()
+    {
+        assert!(!Preferences::default().quotas.codex_reset_forecast);
+        let enabled: Preferences = serde_json::from_str(r#"{"quotas":{"codexResetForecast":true}}"#).unwrap();
+        assert!(enabled.quotas.codex_reset_forecast);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["quotas"]["codexResetForecast"], true);
     }
 
     #[test]
