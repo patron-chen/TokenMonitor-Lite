@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::{
-    detail::time,
+    detail::{codex_context_effort, time},
     model::{reasoning_effort, Session, SessionActivity, SessionContext},
     sources::{codex_index_id, Sources},
 };
@@ -19,19 +19,26 @@ const RECENT_MS: i64 = 10 * 60_000;
 const LIVE_TAIL_BYTES: u64 = 512 * 1024;
 const SETTING_TAIL_BYTES: u64 = 96 * 1024;
 
-pub fn enrich(sources: &Sources, rows: &mut [Session])
+pub(crate) struct CodexMetadata
 {
-    let catalog = read_catalog(sources.codex_root(), rows);
-    let now = Utc::now().timestamp_millis();
-    for row in rows
+    catalog: HashMap<String, CatalogRow>,
+    now: i64,
+}
+
+impl CodexMetadata
+{
+    pub(crate) fn new(sources: &Sources, rows: &[Session]) -> Self
     {
-        if row.tool != "codex"
-        {
-            row.native_id = Some(row.id.clone());
-            continue;
+        Self {
+            catalog: read_catalog(sources.codex_root(), rows),
+            now: Utc::now().timestamp_millis(),
         }
+    }
+
+    pub(crate) fn enrich(&self, sources: &Sources, row: &mut Session)
+    {
         row.native_id = codex_index_id(&row.id).map(str::to_owned);
-        if let Some(saved) = row.native_id.as_deref().and_then(|id| catalog.get(id))
+        if let Some(saved) = row.native_id.as_deref().and_then(|id| self.catalog.get(id))
         {
             row.reasoning_effort.clone_from(&saved.effort);
             row.latest_model.clone_from(&saved.model);
@@ -42,16 +49,16 @@ pub fn enrich(sources: &Sources, rows: &mut [Session])
                 row.title = saved.title.clone().unwrap_or_default();
             }
         }
-        let recent = row.last_used_at.is_some_and(|at| now.saturating_sub(at) <= RECENT_MS);
-        if row.archived || (!recent && row.reasoning_effort.is_some()) { continue; }
-        let Some(file) = sources.codex_file(&row.id) else { continue };
+        let recent = row.last_used_at.is_some_and(|at| self.now.saturating_sub(at) <= RECENT_MS);
+        if row.archived || (!recent && row.reasoning_effort.is_some()) { return; }
+        let Some(file) = sources.codex_file(&row.id) else { return };
         if file.components().any(|part| part.as_os_str() == "archived_sessions")
         {
             row.archived = true;
-            if row.reasoning_effort.is_some() { continue; }
+            if row.reasoning_effort.is_some() { return; }
         }
-        if file.extension().is_none_or(|extension| extension != "jsonl") { continue; }
-        let Some(tail) = read_tail(&file, if recent { LIVE_TAIL_BYTES } else { SETTING_TAIL_BYTES }) else { continue };
+        if file.extension().is_none_or(|extension| extension != "jsonl") { return; }
+        let Some(tail) = read_tail(&file, if recent { LIVE_TAIL_BYTES } else { SETTING_TAIL_BYTES }) else { return };
         let status = read_status(&tail);
         // A current turn's explicit setting (including a clear) overrides its catalog.
         if let Some(setting) = status.effort { row.reasoning_effort = setting; }
@@ -167,8 +174,7 @@ fn read_status(tail: &[u8]) -> Status
         let at = time(&value["timestamp"]);
         if value["type"] == "turn_context"
         {
-            let effort = data.get("effort").unwrap_or(&data["reasoning_effort"]);
-            status.effort = Some(effort.as_str().and_then(reasoning_effort));
+            status.effort = Some(codex_context_effort(data));
             status.model = data["model"].as_str().filter(|model| !model.is_empty()).map(str::to_owned);
         }
         let Some(at) = at else { continue };

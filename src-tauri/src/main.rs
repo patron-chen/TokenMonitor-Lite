@@ -437,10 +437,7 @@ async fn get_session_detail(
         let span = current_span(period);
         let session = engine.cache.session(period, &engine.scope_key(&span), &tool, &session_id)
             .map_err(|_| "Could not open the session.".to_string())?;
-        Ok(session.map(|mut session| {
-            session_metadata::enrich(&engine.sources, std::slice::from_mut(&mut session));
-            detail::read(&engine.sources, session, &span, sort, page)
-        }))
+        Ok(session.map(|session| detail::read(&engine.sources, session, &span, sort, page)))
     }).await.map_err(|error| error.to_string())?
 }
 

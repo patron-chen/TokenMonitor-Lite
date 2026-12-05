@@ -39,17 +39,53 @@ pub(super) fn read(paths: &[PathBuf], models: &[String], span: &Span, conversati
     Ok(false)
 }
 
+pub(super) fn latest_effort(paths: &[PathBuf]) -> Option<String>
+{
+    paths.iter().filter_map(|path|
+    {
+        let effort = read_latest_effort(path).ok().flatten()?;
+        let modified = fs::metadata(path).and_then(|file| file.modified()).ok();
+        Some((modified, effort))
+    }).max_by_key(|(modified, _)| *modified).and_then(|(_, effort)| effort)
+}
+
+fn read_latest_effort(path: &Path) -> rusqlite::Result<Option<Option<String>>>
+{
+    let mut db = open(path)?;
+    let tx = db.transaction()?;
+    let mut select = tx.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC")?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()?
+    {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some((chat, _, _)) = generation(&blob)
+        {
+            // Keep a missing level on the latest generation distinct from an empty database.
+            let effort = generation_effort(&blob, chat, &executor_efforts(&tx));
+            return Ok(Some(effort.map(str::to_owned)));
+        }
+    }
+    Ok(None)
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection>
+{
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(500))?;
+    Ok(db)
+}
+
 fn read_database(
     path: &Path, models: &[String], span: &Span,
     conversation: &mut Conversation, seen: &mut HashSet<String>,
 ) -> rusqlite::Result<()>
 {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(Duration::from_millis(500))?;
-    // The steps and the generations must come from the same committed WAL view.
+    let mut db = open(path)?;
+    // Read steps, executor settings and generations from the same committed WAL view.
     let tx = db.transaction()?;
     let metering = conversation.metering.is_some();
     let steps = load_steps(&tx, metering)?;
+    let efforts = (!metering).then(|| executor_efforts(&tx));
     let fallback = tx.query_row(
         "SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |row| row.get::<_, Vec<u8>>(0),
     ).optional().ok().flatten().and_then(|data| bytes(&data, 2).and_then(timestamp))
@@ -61,10 +97,7 @@ fn read_database(
     {
         let index: i64 = row.get(0)?;
         let blob: Vec<u8> = row.get(1)?;
-        let Some(chat) = bytes(&blob, 1) else { continue };
-        let Some(usage) = bytes(chat, 4) else { continue };
-        let counts = parse_usage(usage);
-        if counts.total() == 0 { continue; }
+        let Some((chat, usage, counts)) = generation(&blob) else { continue };
         let response = string(usage, 11);
         if response.is_some_and(|id| !seen.insert(id.to_owned())) { continue; }
         let step_id = number(&blob, 2).or_else(|| bytes(&blob, 2).and_then(|mut packed| varint(&mut packed)))
@@ -91,7 +124,8 @@ fn read_database(
             .or_else(|| (models.len() == 1 && models[0] != "unknown").then(|| models[0].clone()));
         let tools = step.map(|step| step.tools.clone()).unwrap_or_default();
         let timing = recorded_at.and_then(|_| generation_timing(chat));
-        let mut turn = Turn::new(at, model, tools, counts, "reply").with_timing(timing);
+        let effort = efforts.as_ref().and_then(|efforts| generation_effort(&blob, chat, efforts)).map(str::to_owned);
+        let mut turn = Turn::new(at, model, tools, counts, "reply", effort).with_timing(timing);
         turn.response_id = response.map(str::to_owned);
         if metering && turn.response_id.is_none()
         {
@@ -181,6 +215,45 @@ fn prompt_summary(prompt: &str) -> Option<String>
     let prompt = prompt.split_once("<USER_REQUEST>").and_then(|(_, rest)| rest.split_once("</USER_REQUEST>").map(|(request, _)| request))
         .unwrap_or(prompt);
     summary(prompt)
+}
+
+fn generation(blob: &[u8]) -> Option<(&[u8], &[u8], TokenCounts)>
+{
+    let chat = bytes(blob, 1)?;
+    let usage = bytes(chat, 4)?;
+    let counts = parse_usage(usage);
+    (counts.total() > 0).then_some((chat, usage, counts))
+}
+
+fn executor_efforts(db: &Connection) -> HashMap<Vec<u8>, &'static str>
+{
+    // Older databases can omit executor metadata. Their generation rows remain readable.
+    let Ok(mut select) = db.prepare("SELECT data FROM executor_metadata") else { return HashMap::new() };
+    let Ok(rows) = select.query_map([], |row| row.get::<_, Vec<u8>>(0)) else { return HashMap::new() };
+    rows.filter_map(Result::ok).filter_map(|blob|
+    {
+        let executor = bytes(&blob, 9)?;
+        let model = string(bytes(bytes(&blob, 10)?, 1)?, 28)?;
+        let effort = variant_effort(model).or_else(|| variant_effort(model_alias(model)))?;
+        Some((executor.to_vec(), effort))
+    }).collect()
+}
+
+fn generation_effort(blob: &[u8], chat: &[u8], efforts: &HashMap<Vec<u8>, &'static str>) -> Option<&'static str>
+{
+    // The generation's executor ID selects its own configured model variant.
+    bytes(blob, 4).and_then(|executor| efforts.get(executor).copied())
+        .or_else(|| string(chat, 19).map(model_alias).and_then(variant_effort))
+}
+
+fn variant_effort(model: &str) -> Option<&'static str>
+{
+    if !["gemini-", "claude-", "gpt-oss-"].into_iter().any(|prefix| model.starts_with(prefix))
+    {
+        return None;
+    }
+    ["extra-low", "extra-high", "minimal", "low", "medium", "high", "xhigh", "max"].into_iter()
+        .find(|&level| model.strip_suffix(level).is_some_and(|prefix| prefix.ends_with('-')))
 }
 
 fn parse_usage(usage: &[u8]) -> TokenCounts
@@ -313,12 +386,19 @@ mod tests
     #[test]
     fn reads_linked_sqlite_usage_and_prompt_before_checkpoint()
     {
-        let path = std::env::temp_dir().join(format!("token-monitor-lite-ag-{}.db", std::process::id()));
+        let home = std::env::temp_dir().join(format!("token-monitor-lite-ag-{}", std::process::id()));
+        let dir = home.join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.db");
         let timestamp = 1_795_108_009_u64;
         let writer = Connection::open(&path).unwrap();
         writer.pragma_update(None, "journal_mode", "WAL").unwrap();
         writer.execute_batch("CREATE TABLE gen_metadata(idx INTEGER,data BLOB);
+            CREATE TABLE executor_metadata(idx INTEGER,data BLOB);
             CREATE TABLE steps(idx INTEGER,step_type INTEGER,metadata BLOB,step_payload BLOB);").unwrap();
+        let executor = |id, variant| [b(9, id), b(10, &b(1, &b(28, variant)))].concat();
+        writer.execute("INSERT INTO executor_metadata VALUES (0,?1)", [executor(b"first", b"gemini-3.5-flash-medium")]).unwrap();
+        writer.execute("INSERT INTO executor_metadata VALUES (1,?1)", [executor(b"second", b"gemini-4-neon-xhigh")]).unwrap();
         let data = [
             v(1, 550), v(2, 20), v(3, 9), v(5, 12), v(9, 7), v(10, 2), b(11, b"fixture-response"),
         ].concat();
@@ -329,31 +409,44 @@ mod tests
         writer.execute("INSERT INTO steps VALUES (0,14,?1,?2)", rusqlite::params![v(3,4),prompt]).unwrap();
         let step = [b(1, &v(1, timestamp)), b(9, &b(11, b"fixture-response"))].concat();
         writer.execute("INSERT INTO steps VALUES (1,15,?1,?2)", rusqlite::params![step,planner]).unwrap();
-        writer.execute("INSERT INTO gen_metadata VALUES (0,?1)", [b(1, &chat)]).unwrap();
+        writer.execute("INSERT INTO gen_metadata VALUES (0,?1)", [[b(1, &chat), b(4, b"first")].concat()]).unwrap();
         // Recent IDE rows carry the clock on the linked planner step.
         let usage = [v(2, 20), v(3, 225), v(9, 5), v(10, 220)].concat();
         let chat = [b(4, &usage), b(9, &b(2, &v(1, 42))),
             b(11, &[v(1, 1), v(2, 250_000_000)].concat()),
             b(12, &[v(1, 1), v(2, 750_000_000)].concat())].concat();
-        let gen = [b(1, &chat), b(2, &var(7))].concat();
+        let gen = [b(1, &chat), b(2, &var(7)), b(4, b"second")].concat();
         writer.execute("INSERT INTO steps VALUES (7,15,?1,NULL)", [b(1, &v(1, timestamp + 5))]).unwrap();
         writer.execute("INSERT INTO gen_metadata VALUES (1,?1)", [gen]).unwrap();
         let now = DateTime::<Utc>::from_timestamp(timestamp as i64, 0).unwrap();
         let span = Span::new(Period::Today, now, chrono_tz::Asia::Shanghai, Weekday::Mon);
-        let mut conversation = Conversation::default();
-        assert!(!read(std::slice::from_ref(&path), &[], &span, &mut conversation).unwrap());
-        assert_eq!(conversation.exchanges[0].prompt.as_deref(), Some("Inspect the project"));
-        let turn = &conversation.exchanges[0].turns[0];
+        let sources = crate::sources::Sources::from_home(Some(home.clone()));
+        let mut session = super::super::tests::session("antigravity", "fixture");
+        session.sources.push("antigravity-cli".into());
+        session.usage.tokens = 286;
+        super::super::enrich_sessions(&sources, std::slice::from_mut(&mut session));
+        assert_eq!(serde_json::to_value(&session).unwrap()["reasoningEffort"], "xhigh");
+        let detail = super::super::read(&sources, session, &span, super::super::Sort::Newest, 0);
+        assert_eq!(detail.status, "ready");
+        let response = serde_json::to_value(&detail).unwrap();
+        assert_eq!(response["session"]["reasoningEffort"], "xhigh");
+        assert_eq!(response["exchanges"][0]["turns"][0]["reasoningEffort"], "medium");
+        assert_eq!(detail.exchanges[0].prompt.as_deref(), Some("Inspect the project"));
+        let turn = &detail.exchanges[0].turns[0];
         assert_eq!(turn.tokens, 41);
         assert_eq!(turn.model.as_deref(), Some("gemini-3.5-flash-high"));
+        assert_eq!(turn.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(turn.timing, super::super::TranscriptTiming::from_elapsed(1000, Some(250)));
         assert_eq!(turn.tools, ["list_directory"]);
-        let modern = &conversation.exchanges[0].turns[1];
+        let modern = &detail.exchanges[0].turns[1];
+        assert_eq!(modern.reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(modern.at, Some((timestamp as i64 + 5) * 1000));
         assert_eq!(modern.counts.output, Some(220));
         assert_eq!(modern.timing, super::super::TranscriptTiming::from_elapsed(3000, Some(1250)));
+        assert_eq!(latest_effort(std::slice::from_ref(&path)).as_deref(), Some("xhigh"));
         // Estimate only timestamped generations, even when an undated row has billable usage.
         writer.execute("INSERT INTO gen_metadata VALUES (2,?1)", [b(1, &b(4, &usage))]).unwrap();
+        assert_eq!(latest_effort(std::slice::from_ref(&path)), None);
         let metered = super::super::read_metered("antigravity", &path, 0, |_| {}).unwrap();
         assert!(metered.partial);
         assert_eq!(metered.requests.len(), 2);
@@ -362,5 +455,20 @@ mod tests
         assert_eq!(metered.requests[1].at, (timestamp as i64 + 5) * 1000);
         drop(writer);
         let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
+        let _ = fs::remove_dir(home.join(".gemini/antigravity-cli"));
+        let _ = fs::remove_dir(home.join(".gemini"));
+        let _ = fs::remove_dir(home);
+    }
+
+    #[test]
+    fn recognizes_legacy_model_variants_without_guessing_a_level_for_thinking()
+    {
+        let efforts = executor_efforts(&Connection::open_in_memory().unwrap());
+        let from_model = |model| generation_effort(&[], &b(19, model), &efforts);
+        assert_eq!(variant_effort("gemini-3.5-flash-low"), Some("low"));
+        assert_eq!(from_model(b"model_placeholder_m187"), Some("extra-low"));
+        assert_eq!(from_model(b"gemini-4-neon"), None);
+        assert_eq!(from_model(b"claude-opus-4-6-thinking"), None);
     }
 }

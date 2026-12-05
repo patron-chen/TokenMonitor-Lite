@@ -3,13 +3,14 @@ mod codex;
 mod dsh;
 mod timing;
 
-use std::{fs::File, io::{self, BufRead, BufReader, Read}, path::Path};
+use std::{fs::File, io::{self, BufRead, BufReader, Read}, path::{Path, PathBuf}};
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{model::{Session, Span, TokenCounts, PAGE_SIZE}, sources::Sources};
+use crate::{model::{Session, Span, TokenCounts, PAGE_SIZE}, session_metadata::CodexMetadata, sources::Sources};
+pub(crate) use codex::context_effort as codex_context_effort;
 use timing::{Performance, TranscriptTiming};
 
 const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -70,10 +71,13 @@ struct Turn
 
 impl Turn
 {
-    fn new(at: Option<i64>, model: Option<String>, tools: Vec<String>, counts: TokenCounts, kind: &'static str) -> Self
+    fn new(
+        at: Option<i64>, model: Option<String>, tools: Vec<String>, counts: TokenCounts, kind: &'static str,
+        reasoning_effort: Option<String>,
+    ) -> Self
     {
         Self {
-            at, model, tools, counts, tokens: counts.total(), kind, reasoning_effort: None,
+            at, model, tools, counts, tokens: counts.total(), kind, reasoning_effort,
             performance: None, timing: None, response_id: None, service_tier: None, reasoning_exposed: false,
         }
     }
@@ -191,22 +195,70 @@ impl Exchange
     }
 }
 
+// Both session views use the same source lookup and exhaustively handle each reader.
+enum SessionReader
+{
+    Codex,
+    Antigravity(Vec<PathBuf>),
+    Dsh(Option<PathBuf>),
+    Unsupported,
+}
+
+impl SessionReader
+{
+    fn for_session(sources: &Sources, session: &Session) -> Self
+    {
+        match session.tool.as_str()
+        {
+            "codex" => Self::Codex,
+            "antigravity" => Self::Antigravity(sources.antigravity_files(&session.id, &session.sources)),
+            "dsh" => Self::Dsh(dsh::find(sources, &session.id)),
+            _ => Self::Unsupported,
+        }
+    }
+
+    fn enrich(&self, sources: &Sources, catalog: &CodexMetadata, session: &mut Session)
+    {
+        session.native_id = Some(session.id.clone());
+        match self
+        {
+            Self::Codex => catalog.enrich(sources, session),
+            Self::Antigravity(files) => session.reasoning_effort = antigravity::latest_effort(files),
+            Self::Dsh(file) => session.reasoning_effort = file.as_deref().and_then(dsh::latest_effort),
+            Self::Unsupported => {}
+        }
+    }
+
+    fn read(
+        &self, sources: &Sources, session: &Session, span: &Span, conversation: &mut Conversation,
+    ) -> Option<io::Result<bool>>
+    {
+        match self
+        {
+            Self::Codex => sources.codex_file(&session.id).map(|file| codex::read(&file, span, conversation)),
+            Self::Antigravity(files) => (!files.is_empty()).then(|| antigravity::read(files, &session.models, span, conversation)),
+            Self::Dsh(file) => file.as_deref().map(|file| dsh::read(file, span, conversation)),
+            Self::Unsupported => None,
+        }
+    }
+}
+
+pub(crate) fn enrich_sessions(sources: &Sources, sessions: &mut [Session])
+{
+    let catalog = CodexMetadata::new(sources, sessions);
+    for session in sessions
+    {
+        SessionReader::for_session(sources, session).enrich(sources, &catalog, session);
+    }
+}
+
 pub fn read(sources: &Sources, mut session: Session, span: &Span, sort: Sort, page: u32) -> Detail
 {
+    let reader = SessionReader::for_session(sources, &session);
+    let catalog = CodexMetadata::new(sources, std::slice::from_ref(&session));
+    reader.enrich(sources, &catalog, &mut session);
     let mut conversation = Conversation::default();
-    let result = match session.tool.as_str()
-    {
-        "codex" => sources.codex_file(&session.id)
-            .map(|file| codex::read(&file, span, &mut conversation)),
-        "dsh" => dsh::find(sources, &session.id)
-            .map(|file| dsh::read(&file, span, &mut conversation)),
-        "antigravity" =>
-        {
-            let files = sources.antigravity_files(&session.id, &session.sources);
-            (!files.is_empty()).then(|| antigravity::read(&files, &session.models, span, &mut conversation))
-        }
-        _ => None,
-    };
+    let result = reader.read(sources, &session, span, &mut conversation);
     if conversation.native_id.is_some() { session.native_id = conversation.native_id; }
     let observed_tokens = conversation.exchanges.iter().map(|group| group.tokens).sum();
     let status = match result
@@ -349,6 +401,33 @@ fn add_tool(tools: &mut Vec<String>, name: Option<&str>)
         if !tools.iter().any(|value| value == name)
         {
             tools.push(name.chars().take(100).collect());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::settings::ToolSelection;
+
+    pub(super) fn session(tool: &str, id: &str) -> Session
+    {
+        Session {
+            tool: tool.into(), id: id.into(), title: String::new(), models: Vec::new(), last_used_at: None,
+            usage: Default::default(), metrics: Default::default(), model_usage: Vec::new(), native_id: None,
+            reasoning_effort: None, latest_model: None, archived: false, activity: None, context: None, sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_tracked_tool_has_a_reader_for_both_session_views()
+    {
+        let sources = Sources::from_home(Some(std::env::temp_dir().join("token-monitor-lite-no-session-fixture")));
+        for tool in ToolSelection::IDS
+        {
+            let session = session(tool, "fixture");
+            assert!(!matches!(SessionReader::for_session(&sources, &session), SessionReader::Unsupported), "{tool}");
         }
     }
 }

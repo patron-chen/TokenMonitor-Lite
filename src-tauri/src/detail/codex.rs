@@ -7,6 +7,11 @@ use crate::{model::reasoning_effort, sources::codex_index_id};
 use super::{add_tool, content_prompt, image_label, number, records_matching, summary, text, time,
     Conversation, Span, TokenCounts, TranscriptTiming, Turn};
 
+pub(crate) fn context_effort(payload: &Value) -> Option<String>
+{
+    text(payload.get("effort").unwrap_or(&payload["reasoning_effort"])).and_then(reasoning_effort)
+}
+
 pub(super) fn read(path: &Path, span: &Span, conversation: &mut Conversation) -> io::Result<bool>
 {
     read_observing(path, span, conversation, |_| {})
@@ -190,7 +195,7 @@ impl<'a> Parser<'a>
                 self.model = model(payload).or_else(|| self.model.clone());
                 // An omitted tier is unknown for this turn, even if the previous turn used Fast.
                 self.service_tier = service_tier(payload);
-                self.effort = text(payload.get("effort").unwrap_or(&payload["reasoning_effort"])).and_then(reasoning_effort);
+                self.effort = context_effort(payload);
                 self.clock.start_turn(at);
             }
             _ if self.fork_prefix =>
@@ -214,8 +219,8 @@ impl<'a> Parser<'a>
                     let model = model(payload).or_else(|| self.model.clone());
                     let reasoning_exposed = self.clock.reasoning_exposed;
                     let timing = self.clock.finish(at, counts.reasoning.unwrap_or(0), true);
-                    let mut turn = Turn::new(at, model, std::mem::take(&mut self.tools), counts, "reply").with_timing(timing);
-                    turn.reasoning_effort.clone_from(&self.effort);
+                    let mut turn = Turn::new(at, model, std::mem::take(&mut self.tools), counts, "reply", self.effort.clone())
+                        .with_timing(timing);
                     turn.service_tier = service_tier(payload).or_else(|| self.service_tier.clone());
                     turn.response_id = text(&payload["response_id"]).map(str::to_owned);
                     turn.reasoning_exposed = reasoning_exposed;
@@ -339,8 +344,7 @@ impl<'a> Parser<'a>
             let timing = self.clock.finish(at, counts.reasoning.unwrap_or(0), false);
             timing.filter(|_| last.is_none_or(|usage| usage == raw))
         };
-        let mut turn = Turn::new(at, model, tools, counts, "reply").with_timing(timing);
-        turn.reasoning_effort = effort;
+        let mut turn = Turn::new(at, model, tools, counts, "reply", effort).with_timing(timing);
         turn.service_tier = tier.or_else(|| self.service_tier.clone());
         turn.response_id = response_id;
         turn.reasoning_exposed = reasoning_exposed;

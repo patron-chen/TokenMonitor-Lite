@@ -16,11 +16,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::{
     app_log::AppLog,
     cache::{Cache, Report}, model::{next_midnight, system_zone, Activity, DailyUsage, Period, SessionPage, Span, Summary, PAGE_SIZE},
+    detail,
     pricing::Pricing,
     quota::sampler::UsageSignal,
     settings::{CollectionSettings, PreferencesStore, ToolSelection},
     sources::Sources,
-    session_metadata,
 };
 
 mod schedule;
@@ -157,7 +157,7 @@ impl Engine
             return Ok(SessionPage::default());
         }
         let mut page = self.cache.sessions(period, &self.scope_key(&current_span(period)), tool, query, page, limit)?;
-        session_metadata::enrich(&self.sources, &mut page.rows);
+        detail::enrich_sessions(&self.sources, &mut page.rows);
         Ok(page)
     }
 

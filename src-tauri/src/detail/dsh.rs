@@ -2,8 +2,10 @@ use std::{collections::{HashMap, HashSet}, io, path::{Path, PathBuf}};
 
 use serde_json::Value;
 
-use super::{add_tool, content_prompt, number, records, text, time, Conversation, Span, TokenCounts, Turn};
-use crate::sources::Sources;
+use super::{add_tool, content_prompt, number, records, records_matching, text, time, Conversation, Span, TokenCounts, Turn};
+use crate::{model::reasoning_effort, sources::Sources};
+
+const REQUEST_HEADER: &str = "request/header";
 
 pub(super) fn find(sources: &Sources, id: &str) -> Option<PathBuf>
 {
@@ -22,6 +24,37 @@ pub(super) fn find(sources: &Sources, id: &str) -> Option<PathBuf>
 
 pub(super) fn read(path: &Path, span: &Span, conversation: &mut Conversation) -> io::Result<bool>
 {
+    let lineage = read_lineage(path)?;
+    let mut parser = Parser {
+        span, conversation, lineage, index: 0, seen: HashSet::new(),
+        model: None, provider: None, effort: None, starts: HashMap::new(), settled: None,
+    };
+    records(path, true, |row| { parser.record(&row); true })
+}
+
+pub(super) fn latest_effort(path: &Path) -> Option<String>
+{
+    let lineage = read_lineage(path).ok()?;
+    let mut effort = None;
+    // Native JSONL headers contain this literal. Skip decoding answer and tool bodies on the list.
+    let marker = br#""request/header""#;
+    records_matching(path, true, |line| line.windows(marker.len()).any(|part| part == marker), |row| {
+        if row["type"] == REQUEST_HEADER && !lineage.inherited(row["seq"].as_i64())
+        {
+            effort = request_effort(&row["data"]["header"]["config"]);
+        }
+        true
+    }).ok()?;
+    effort
+}
+
+fn request_effort(configuration: &Value) -> Option<String>
+{
+    text(&configuration["reasoningEffort"]).and_then(reasoning_effort)
+}
+
+fn read_lineage(path: &Path) -> io::Result<Lineage>
+{
     let mut lineage = Lineage::default();
     let mut record_index = 0;
     records(path, true, |row| {
@@ -39,11 +72,7 @@ pub(super) fn read(path: &Path, span: &Span, conversation: &mut Conversation) ->
         }
         true
     })?;
-    let mut parser = Parser {
-        span, conversation, lineage, index: 0, seen: HashSet::new(),
-        model: None, provider: None, starts: HashMap::new(), settled: None,
-    };
-    records(path, true, |row| { parser.record(&row); true })
+    Ok(lineage)
 }
 
 #[derive(Default)]
@@ -52,6 +81,14 @@ struct Lineage
     header: usize,
     cut: Option<i64>,
     tagged: bool,
+}
+
+impl Lineage
+{
+    fn inherited(&self, seq: Option<i64>) -> bool
+    {
+        (self.tagged && self.cut.is_none()) || seq.zip(self.cut).is_some_and(|(seq, cut)| seq < cut)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +103,7 @@ struct Parser<'a>
     seen: HashSet<(String, i64, Option<String>, Option<String>, TokenCounts)>,
     model: Option<String>,
     provider: Option<String>,
+    effort: Option<String>,
     starts: HashMap<(i64, i64), i64>,
     settled: Option<((i64, i64), Kind)>,
 }
@@ -76,9 +114,7 @@ impl Parser<'_>
     {
         self.index += 1;
         let seq = row["seq"].as_i64();
-        if self.lineage.header > 0 && self.index > self.lineage.header &&
-            ((self.lineage.tagged && self.lineage.cut.is_none()) ||
-                seq.zip(self.lineage.cut).is_some_and(|(seq, cut)| seq < cut))
+        if self.lineage.header > 0 && self.index > self.lineage.header && self.lineage.inherited(seq)
         {
             return;
         }
@@ -90,11 +126,12 @@ impl Parser<'_>
             Some("assistant/message") => Kind::Reply,
             Some("assistant/attempt") => Kind::Attempt,
             Some("compaction/summary") => Kind::Compaction,
-            Some("request/header") =>
+            Some(REQUEST_HEADER) =>
             {
                 let configuration = &data["header"]["config"];
                 self.model = text(&configuration["model"]).map(str::to_owned).or_else(|| self.model.take());
                 self.provider = text(&configuration["provider"]).map(str::to_owned).or_else(|| self.provider.take());
+                self.effort = request_effort(configuration);
                 return;
             }
             Some("user/message") =>
@@ -138,10 +175,12 @@ impl Parser<'_>
         };
         if counts.total() == 0 { return; }
         let source = &data["message"]["source"];
+        let source_model = text(&source["model"]);
+        let source_provider = text(&source["provider"]);
         let model = source.pointer("/replayState/response/responseModel").and_then(text)
             .filter(|value| !value.eq_ignore_ascii_case("keepalive"))
-            .or_else(|| text(&source["model"])).map(str::to_owned).or_else(|| self.model.clone());
-        let provider = text(&source["provider"]).map(str::to_owned).or_else(|| self.provider.clone());
+            .or(source_model).map(str::to_owned).or_else(|| self.model.clone());
+        let provider = source_provider.map(str::to_owned).or_else(|| self.provider.clone());
         let identity = match kind
         {
             Kind::Compaction => text(&data["compactionId"]).map(|id| format!("compaction:{id}")),
@@ -185,7 +224,15 @@ impl Parser<'_>
                 .filter(|event| *event > timestamp).min();
             timing = super::TranscriptTiming::from_events(timestamp, at, first);
         }
-        let mut turn = Turn::new(Some(timestamp), model, tools, counts, label).with_timing(timing);
+        let effort = source.pointer("/replayState/response/providerThinkingLevel").and_then(text).and_then(reasoning_effort)
+            .or_else(|| {
+                // A compaction or rerouted call can have settings of its own.
+                let matches_request = kind != Kind::Compaction
+                    && source_model.zip(self.model.as_deref()).is_none_or(|(source, request)| source == request)
+                    && source_provider.zip(self.provider.as_deref()).is_none_or(|(source, request)| source == request);
+                matches_request.then(|| self.effort.clone()).flatten()
+            });
+        let mut turn = Turn::new(Some(timestamp), model, tools, counts, label, effort).with_timing(timing);
         if kind == Kind::Reply
         {
             turn.response_id = [source.pointer("/replayState/response/responseId"), data["message"].get("id")]
@@ -223,7 +270,7 @@ mod tests
         let mut parser = Parser {
             span: &span, conversation: &mut conversation,
             lineage: Lineage { header: 1, cut: Some(6), tagged: true }, index: 0,
-            seen: HashSet::new(), model: None, provider: None, starts: HashMap::new(), settled: None,
+            seen: HashSet::new(), model: None, provider: None, effort: None, starts: HashMap::new(), settled: None,
         };
         let head = json!({"type":"session","id":"child","isSeeded":true});
         let call = |seq: i64| json!({
@@ -238,6 +285,48 @@ mod tests
         assert_eq!(conversation.exchanges[0].turns[0].counts.output, Some(5));
         assert_eq!(conversation.exchanges[0].turns[0].counts.reasoning, Some(10));
         assert_eq!(conversation.exchanges[0].turns[0].timing, super::super::TranscriptTiming::from_elapsed(1000, Some(400)));
+    }
+
+    #[test]
+    fn dsh_reads_the_latest_local_request_effort_and_each_reply_level()
+    {
+        let path = std::env::temp_dir().join(format!("token-monitor-lite-dsh-effort-{}.jsonl.zstd", std::process::id()));
+        let header = |seq, effort| json!({"type":"request/header","seq":seq,"data":{"header":{"config":{
+            "model":"deepseek-v4-pro", "provider":"deepseek-official", "reasoningEffort":effort
+        }}}});
+        let reply = |seq, level: Option<&str>| json!({
+            "type":"assistant/message","time":1_787_000_000_000_i64,"seq":seq,"data":{
+                "message":{"id":format!("fixture-{seq}"),"source":{
+                    "model":"deepseek-v4-pro","provider":"deepseek-official",
+                    "replayState":{"response":{"providerThinkingLevel":level}}
+                }},"usage":{"inputTokens":100,"outputTokens":10}
+            }
+        });
+        let mut rows = vec![
+            json!({"type":"session","id":"child","isSeeded":true}),
+            header(1, Some("max")),
+            json!({"type":"session/end-seed","seq":2,"data":{"inherited":true}}),
+            reply(3, None),
+            header(4, Some("high")),
+            reply(5, None),
+            header(6, Some("max")),
+            reply(7, Some("low")),
+        ];
+        let write = |rows: &[Value]| {
+            let log = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            std::fs::write(&path, zstd::encode_all(log.as_bytes(), 1).unwrap()).unwrap();
+        };
+        write(&rows);
+        assert_eq!(latest_effort(&path).as_deref(), Some("max"));
+        rows.extend([header(8, None), reply(9, None)]);
+        write(&rows);
+        assert_eq!(latest_effort(&path), None);
+        let span = Span::new(Period::AllTime, Utc::now(), chrono_tz::UTC, Weekday::Mon);
+        let mut conversation = Conversation::default();
+        assert!(!read(&path, &span, &mut conversation).unwrap());
+        let efforts: Vec<_> = conversation.exchanges[0].turns.iter().map(|turn| turn.reasoning_effort.as_deref()).collect();
+        assert_eq!(efforts, [None, Some("high"), Some("low"), None]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
