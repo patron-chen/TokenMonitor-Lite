@@ -4,6 +4,7 @@ import { locale, localized } from './language.svelte';
 
 const minutes = localized(locale => new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }));
 const percent = localized(locale => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }));
+const budgetPercent = localized(locale => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }));
 
 export function quotaGroups(windows: QuotaWindow[])
 {
@@ -44,18 +45,32 @@ export function reset(at: number | null, now: number, compact = false)
 
 export const remainingPercent = (remaining: number) => percent().format(remaining / 100);
 
+export function weeklyBudgetLabel(window: QuotaWindow, now: number)
+{
+  if (window.minutes !== 10080 || window.remaining >= 100 || !window.resetsAt || window.resetsAt <= now) return '';
+
+  const days = (window.resetsAt - now) / 86_400_000;
+  const amount = budgetPercent().format(window.remaining / 100 / Math.max(1, days));
+  return days < 1 ? local(`${amount} left before reset`, `重置前可用 ${amount}`) :
+    local(`Daily budget ${amount}`, `日均可用 ${amount}`);
+}
+
+export function forecastAmount(tokens: number, usd: number | null)
+{
+  return `${compact(tokens)} Token` + (usd == null ? '' : ` · ${apiDollars(usd)}`);
+}
+
 export function forecastLabel(window: QuotaWindow, tracked: boolean, now: number)
 {
   if (!tracked) return local('Usage tracking off', '未启用用量采集');
   if (!window.resetsAt || window.resetsAt <= now) return local('Awaiting update', '等待额度更新');
   const value = window.forecast;
-  if (!value || value.totalTokens == null)
+  if (!value || value.remainingTokens == null)
   {
     return window.forecastResetAt != null ? local('Collecting new samples', '重新采样中') : local('Collecting samples', '样本不足');
   }
-  const prefix = value.basis === 'history' ? local('Hist. ≈', '历史约 ') : local('Est. ', '预计 ');
-  const usd = value.totalUsd == null ? local('unpriced', '缺价') : apiDollars(value.totalUsd);
-  return prefix + compact(value.totalTokens) + ' Token · ' + usd;
+  const amount = forecastAmount(value.remainingTokens, value.remainingUsd);
+  return local(`Est. ${amount} left`, `预计剩余 ${amount}`);
 }
 
 export function quotaMoney(amount: number, currency: QuotaBalance['currency'])

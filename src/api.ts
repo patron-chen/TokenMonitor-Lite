@@ -130,6 +130,8 @@ export interface QuotaForecast
   partial: boolean;
   totalTokens: number | null;
   totalUsd: number | null;
+  remainingTokens: number | null;
+  remainingUsd: number | null;
 }
 
 export interface QuotaBalance { currency: 'USD' | 'CNY'; amount: number }

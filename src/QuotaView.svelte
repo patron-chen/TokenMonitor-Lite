@@ -4,7 +4,7 @@
   import type { CodexResetForecast as CodexResetForecastData, QuotaBalance, QuotaKey, Quotas, QuotaWindow, ToolQuota, ToolSelection } from './api';
   import { apiDollars, compact, local, relativeTime, time, toolInfo } from './display';
   import { isChinese } from './language.svelte';
-  import { duration, forecastLabel, quotaGroups, quotaMoney, remainingPercent, reset } from './quota-display';
+  import { duration, forecastAmount, forecastLabel, quotaGroups, quotaMoney, remainingPercent, reset, weeklyBudgetLabel } from './quota-display';
   import { quotaPopup } from './quota-popup';
   import type { QuotaMetric } from './quota-popup';
   import CodexResetForecast from './CodexResetForecast.svelte';
@@ -292,6 +292,7 @@
 {#snippet windowRow(provider: ToolQuota, window: QuotaWindow)}
   {@const metric = windowMetric(provider, window)}
   {@const resetting = resetState[JSON.stringify(metric.key)]}
+  {@const weeklyBudget = weeklyBudgetLabel(window, now)}
   <div class="limits-window">
     <button class="limits-reading" type="button" aria-label={metric.label + ' · ' + metric.current}
       aria-haspopup="dialog" aria-expanded={activeKey === JSON.stringify(metric.key)}
@@ -308,7 +309,7 @@
       <div class="limits-forecast">
         <span aria-live="polite">{forecastLabel(window, tracked[provider.tool], now)}</span>
         <button class="quota-banked-info forecast-info" type="button"
-          aria-label={metric.label + ' · ' + local('Usage this cycle', '本周期已用量')}
+          aria-label={metric.label + ' · ' + local('Quota estimate details', '额度估算详情')}
           aria-describedby={active?.forecast && active.metric.label === metric.label && active.metric.key.tool === provider.tool ? 'quota-forecast-tooltip' : undefined}
           onpointerenter={event => pointerReading(event, metric, true)} onpointermove={event => pointerReading(event, metric, true)} onpointerleave={leave}
           onfocus={event => showForecast(metric, event.currentTarget)} onblur={leave}
@@ -322,6 +323,7 @@
           </button>
         {/if}
       </div>
+      {#if weeklyBudget}<small class="limits-budget">{weeklyBudget}</small>{/if}
       {#if resetting === 'failed'}<p class="forecast-reset-error" role="alert">{local('Reset failed. Try again.', '重置失败，请重试。')}</p>{/if}
     {/if}
   </div>
@@ -373,7 +375,7 @@
 </section>
 
 <div id="quota-forecast-tooltip" class="forecast-tip" popover="manual" bind:this={forecastTip}
-  role="tooltip" aria-label={local('Usage this cycle', '本周期已用量')}
+  role="tooltip" aria-label={local('Quota estimate details', '额度估算详情')}
   onpointerenter={cancelTimers} onpointerleave={leave} onfocusin={cancelTimers}>
   {#if active?.forecast && activeWindow}
     {#if forecast}
@@ -384,6 +386,10 @@
         <div>{compact(forecast.usedTokens)} Token ·
           {forecast.usedUsd == null ? local('Price unavailable', '暂无估价') : apiDollars(forecast.usedUsd)}
           {forecast.missingPrice && forecast.usedUsd != null ? local(' priced subtotal', ' 已计价小计') : ''}</div>
+      {/if}
+      {#if forecast.totalTokens != null}
+        {@const total = forecastAmount(forecast.totalTokens, forecast.totalUsd)}
+        <small>{local(`Full window estimate ${total}`, `预计整窗 ${total}`)}</small>
       {/if}
       <small>{local('API-equivalent USD', 'API 等值美元')} ·
         {forecast.basis === 'history' ? local('Recent history', '近期历史参考') :

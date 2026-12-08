@@ -41,11 +41,62 @@ fn pairs_plateau_usage_in_both_windows_and_keeps_hover_totals_independent_of_the
     {
         let end = T + 2 * HOUR;
         let points = [reading(T, 85.0, end), reading(T + 400, 85.0, end), reading(T + 900, 85.0 - drop, end)];
-        let f = estimate(&window(minutes, end), points[2].at, &points, &ledger, now).unwrap();
+        let f = estimate("codex", &window(minutes, end), points[2].at, &points, &ledger, now).unwrap();
         assert_eq!((f.basis, f.total_tokens, f.used_tokens), ("current", Some(tokens), Some(200_425)));
         assert!((f.total_usd.unwrap() - usd).abs() < 1e-9);
         assert!((f.used_usd.unwrap() - 1.90).abs() < 1e-9);
     }
+}
+
+#[test]
+fn antigravity_calibrates_rebounds_with_net_points_and_all_requests()
+{
+    let end = T + 2 * HOUR;
+    let points = [reading(T, 80.0, end), reading(T + 1000, 76.0, end),
+        reading(T + 2000, 78.0, end), reading(T + 3000, 74.0, end)];
+    let now = points[3].at;
+    let data = ledger((1..=3).map(|n| request(T + n * 1000, 40_000, 0.04)).collect(), now);
+    for minutes in [300, 10_080]
+    {
+        let mut selected = window(minutes, end);
+        selected.remaining = points[3].value;
+        let forecast = estimate("antigravity", &selected, now, &points, &data, now).unwrap();
+        assert_eq!((forecast.basis, forecast.used_tokens, forecast.total_tokens, forecast.remaining_tokens),
+            ("current", Some(120_000), Some(2_000_000), Some(1_480_000)));
+        assert!((forecast.total_usd.unwrap() - 2.0).abs() < 1e-9);
+        assert!((forecast.remaining_usd.unwrap() - 1.48).abs() < 1e-9);
+        let codex = estimate("codex", &selected, now, &points, &data, now).unwrap();
+        assert_eq!((codex.total_tokens, codex.remaining_tokens), (Some(1_000_000), Some(740_000)));
+    }
+}
+
+#[test]
+fn antigravity_repeated_rebounds_count_as_one_sample()
+{
+    let end = T + 2 * HOUR;
+    let percentages = [97.424, 95.739, 96.335, 95.634, 96.335, 95.913];
+    let points = percentages.iter().enumerate().map(|(n, &pct)| reading(T + n as i64 * 1000, pct, end));
+    let data = ledger([1_558_900, 101_250, 500_000, 107_500, 669_350].into_iter().enumerate()
+        .map(|(n, tokens)| request(T + (n as i64 + 1) * 1000, tokens, 0.0)).collect(), T + 5000);
+    let samples = calibration_samples(points, &data, "", 5 * HOUR, end - 5 * HOUR, true);
+    let [sample] = samples.as_slice() else { panic!("expected a single calibration sample") };
+    assert!((sample.drop() - 1.511).abs() < 1e-9);
+    let work = Workload::from_requests(data.events("", sample.first, sample.last.at).iter());
+    assert_eq!((work.calls, work.amount.tokens), (5, 2_937_000));
+}
+
+#[test]
+fn antigravity_rebounds_stop_at_unmatched_drops_gaps_and_refills()
+{
+    let end = T + 2 * HOUR;
+    let points = [80.0, 76.0, 78.0, 75.0, 73.0, 70.0, 100.0, 94.0].into_iter().enumerate()
+        .map(|(n, pct)| reading(T + n as i64 * 1000, pct, end)).collect::<Vec<_>>();
+    let mut data = ledger([1, 2, 3, 5, 7].into_iter().map(|n| request(T + n * 1000, 1000, 0.0)).collect(), T + 7000);
+    let ranges = |data: &Ledger| calibration_samples(points.iter().copied(), data, "", 5 * HOUR, end - 5 * HOUR, true)
+        .into_iter().map(|sample| (sample.first, sample.last.at, sample.drop())).collect::<Vec<_>>();
+    assert_eq!(ranges(&data), [(T + 1, T + 3000, 5.0), (T + 4001, T + 5000, 3.0), (T + 6001, T + 7000, 6.0)]);
+    data.gaps.push((T + 2500, T + 2500));
+    assert_eq!(ranges(&data), [(T + 1, T + 2000, 2.0), (T + 4001, T + 5000, 3.0), (T + 6001, T + 7000, 6.0)]);
 }
 
 #[test]
@@ -57,14 +108,19 @@ fn new_cycle_uses_only_previous_valid_intervals_until_it_has_five_points()
         reading(T + HOUR, 98.0, end), reading(T + 2 * HOUR, 95.0, end)];
     let mut data = ledger(vec![request(old + HOUR, 50_000, 0.3), request(T + HOUR, 1000, 0.01),
         request(T + 2 * HOUR, 4000, 0.04)], T + HOUR);
-    let historic = estimate(&window(300, end), rows[3].at, &rows, &data, data.through).unwrap();
-    assert_eq!((historic.basis, historic.total_tokens, historic.used_tokens), ("history", Some(500_000), Some(1000)));
+    let mut selected = window(300, end);
+    selected.remaining = rows[3].value;
+    let historic = estimate("codex", &selected, rows[3].at, &rows, &data, data.through).unwrap();
+    assert_eq!((historic.basis, historic.total_tokens, historic.remaining_tokens, historic.used_tokens),
+        ("history", Some(500_000), Some(490_000), Some(1000)));
     data.through += HOUR;
-    let current = estimate(&window(300, end), rows[4].at, &rows, &data, data.through).unwrap();
-    assert_eq!((current.basis, current.total_tokens, current.used_tokens), ("current", Some(100_000), Some(5000)));
-    assert!(estimate(&window(300, end), rows[4].at, &rows, &data, end).is_none());
+    selected.remaining = rows[4].value;
+    let current = estimate("codex", &selected, rows[4].at, &rows, &data, data.through).unwrap();
+    assert_eq!((current.basis, current.total_tokens, current.remaining_tokens, current.used_tokens),
+        ("current", Some(100_000), Some(95_000), Some(5000)));
+    assert!(estimate("codex", &selected, rows[4].at, &rows, &data, end).is_none());
     data.since = T;
-    let new_account = estimate(&window(300, end), rows[3].at, &rows[..4], &data, data.through).unwrap();
+    let new_account = estimate("codex", &selected, rows[3].at, &rows[..4], &data, data.through).unwrap();
     assert_eq!(new_account.basis, "insufficient");
 }
 
@@ -75,13 +131,14 @@ fn floating_full_windows_missing_prices_gaps_and_refills_are_distinct()
     let rows = [reading(T - 4000, 100.0, end - 4000), reading(T - 2000, 100.0, end - 2000),
         reading(T + 2000, 93.0, end), reading(T + 3000, 100.0, end), reading(T + 4000, 90.0, end)];
     let mut data = ledger(vec![unpriced(T, 7000), request(T+4000, 1200, 0.2)], T+2000);
-    let first = estimate(&window(300, end), rows[2].at, &rows, &data, data.through).unwrap();
+    let first = estimate("antigravity", &window(300, end), rows[2].at, &rows, &data, data.through).unwrap();
     assert_eq!((first.total_tokens, first.total_usd, first.used_usd, first.missing_price), (Some(100_000), None, None, true));
+    assert!(first.remaining_tokens.is_some() && first.remaining_usd.is_none());
     data.through += 2000;
-    let refill = estimate(&window(300, end), rows[4].at, &rows, &data, data.through).unwrap();
+    let refill = estimate("antigravity", &window(300, end), rows[4].at, &rows, &data, data.through).unwrap();
     assert_eq!((refill.used_tokens, refill.total_tokens, refill.total_usd), (Some(1200), Some(12_000), Some(2.0)));
     data.gaps.push((T, T+4000));
-    let partial = estimate(&window(300, end), rows[4].at, &rows, &data, data.through).unwrap();
+    let partial = estimate("antigravity", &window(300, end), rows[4].at, &rows, &data, data.through).unwrap();
     assert!(partial.partial && partial.total_tokens.is_none());
 }
 
@@ -94,10 +151,13 @@ fn crossing_midnight_and_depleting_a_window_preserves_both_sides_of_midnight()
         groups: HashMap::from([(String::new(), vec![request(end - 5 * HOUR - 1, 1000, 2.0),
             request(midnight - 200, 3000, 0.3), request(midnight + 100, 7000, 0.7)])]), gaps: vec![] };
     let points = [reading(midnight - 500, 10.0, end), reading(midnight + 200, 0.0, end)];
-    let f = estimate(&window(300, end), points[1].at, &points, &data, data.through).unwrap();
+    let mut depleted = window(300, end);
+    depleted.remaining = 0.0;
+    let f = estimate("codex", &depleted, points[1].at, &points, &data, data.through).unwrap();
     assert_eq!((f.used_tokens, f.used_usd, f.total_tokens, f.total_usd), (Some(10_000), Some(1.0), Some(100_000), Some(10.0)));
+    assert_eq!((f.remaining_tokens, f.remaining_usd), (Some(0), Some(0.0)));
     let fresh = window(300, end + 5 * HOUR);
-    let f = estimate(&fresh, end, &points, &data, end).unwrap();
+    let f = estimate("codex", &fresh, end, &points, &data, end).unwrap();
     assert_eq!((f.basis, f.used_tokens, f.total_tokens), ("history", None, Some(100_000)));
 }
 
@@ -131,10 +191,10 @@ fn manual_reset_relearns_from_new_pairs_and_keeps_all_cycle_usage()
     let mut data = ledger(vec![request(T - 3 * HOUR, 50_000, 0.5),
         unpriced(T + 700, 90_000),
         request(T + 2500, 30_000, 0.3), request(T + 4000, 2000, 0.04), request(T + 5000, 3000, 0.06)], T + 4000);
-    let early = estimate(&selected, data.through, &points, &data, data.through).unwrap();
+    let early = estimate("codex", &selected, data.through, &points, &data, data.through).unwrap();
     assert_eq!((early.basis, early.total_tokens, early.used_tokens), ("insufficient", None, Some(122_000)));
     data.through = T + 5000;
-    let ready = estimate(&selected, data.through, &points, &data, data.through).unwrap();
+    let ready = estimate("codex", &selected, data.through, &points, &data, data.through).unwrap();
     assert_eq!((ready.basis, ready.used_tokens, ready.total_tokens), ("current", Some(125_000), Some(100_000)));
     assert!(ready.missing_price && (ready.used_usd.unwrap() - 0.4).abs() < 1e-9);
     assert!((ready.total_usd.unwrap() - 2.0).abs() < 1e-9);
@@ -194,6 +254,7 @@ fn reset_persists_for_only_the_selected_tool_group_and_duration()
                 assert_eq!(w.forecast_reset_at.is_some(), selected);
                 assert_eq!((f.used_tokens, f.used_usd), (Some(1000), Some(1.0)));
                 assert_eq!((f.total_tokens, f.total_usd), ((!selected).then_some(10_000), (!selected).then_some(10.0)));
+                assert_eq!((f.remaining_tokens, f.remaining_usd), ((!selected).then_some(8000), (!selected).then_some(8.0)));
             }
         }
     };
@@ -314,18 +375,18 @@ fn recent_model_mix_projects_only_remaining_quota_in_either_window()
             let mut selected = window(minutes, end);
             selected.remaining = remaining;
             let mut data = ledger(events, now);
-            let forecast = estimate(&selected, now, &points, &data, now).unwrap();
+            let forecast = estimate("codex", &selected, now, &points, &data, now).unwrap();
             assert_eq!((forecast.used_tokens, forecast.total_tokens, forecast.model_mix_requests),
                 (Some(200), Some(total), Some(20)));
             assert!((forecast.total_usd.unwrap() - total as f64 / 1000.0).abs() < 1e-8);
 
             // A new model and a manual reset each independently invalidate the learned mix.
             data.groups.get_mut("").unwrap().last_mut().unwrap().model = Some(2);
-            let unknown = estimate(&selected, now, &points, &data, now).unwrap();
+            let unknown = estimate("codex", &selected, now, &points, &data, now).unwrap();
             assert!(unknown.total_tokens.is_some() && unknown.model_mix_requests.is_none());
             data.groups.get_mut("").unwrap().last_mut().unwrap().model = Some(model);
             selected.forecast_reset_at = Some(T);
-            assert!(estimate(&selected, now, &points, &data, now).unwrap().model_mix_requests.is_none());
+            assert!(estimate("codex", &selected, now, &points, &data, now).unwrap().model_mix_requests.is_none());
         }
 
         let mut events = history;
@@ -338,11 +399,13 @@ fn recent_model_mix_projects_only_remaining_quota_in_either_window()
         let mut selected = window(minutes, end);
         selected.remaining = 90.0;
         let data = ledger(events, T + 21);
-        let switched = estimate(&selected, data.through, &rows, &data, data.through).unwrap();
+        let switched = estimate("codex", &selected, data.through, &rows, &data, data.through).unwrap();
         // The first 1000 tokens retain their measured spend; the last 20 calls price the remaining 90 points.
         assert_eq!((switched.used_tokens, switched.total_tokens, switched.model_mix_requests),
             (Some(1200), Some(4800), Some(20)));
         assert!((switched.total_usd.unwrap() - 4.8).abs() < 1e-8);
+        assert_eq!(switched.remaining_tokens, Some(3600));
+        assert!((switched.remaining_usd.unwrap() - 3.6).abs() < 1e-8);
     }
 }
 
@@ -366,10 +429,10 @@ fn only_documented_tiers_share_a_rate_and_only_codex_auto_review_is_free()
     let rows = [reading(T, 90.0, end), reading(T + 2, 80.0, end), reading(T + 3, 75.0, end)];
     let mut data = ledger(vec![Request { speed_factor: 0.0, ..unpriced(T + 1, 10_000) },
         request(T + 2, 1000, 1.0), Request { speed_factor: 0.0, ..unpriced(T + 3, 20_000) }], T + 3);
-    let f = estimate(&window(300, end), data.through, &rows, &data, data.through).unwrap();
+    let f = estimate("codex", &window(300, end), data.through, &rows, &data, data.through).unwrap();
     assert_eq!((f.total_tokens, f.total_usd, f.used_tokens, f.missing_price), (Some(10_000), Some(10.0), Some(31_000), true));
     data.groups.get_mut("").unwrap().retain(|r| !r.billable());
-    assert!(estimate(&window(300, end), data.through, &rows, &data, data.through).unwrap().total_tokens.is_none());
+    assert!(estimate("codex", &window(300, end), data.through, &rows, &data, data.through).unwrap().total_tokens.is_none());
 }
 
 #[test]

@@ -29,6 +29,8 @@ pub(super) struct Forecast
     partial: bool,
     total_tokens: Option<u64>,
     total_usd: Option<f64>,
+    remaining_tokens: Option<u64>,
+    remaining_usd: Option<f64>,
     model_mix_requests: Option<usize>,
 }
 
@@ -153,7 +155,126 @@ impl Ledger
     }
 }
 
-fn estimate(window: &QuotaWindow, observed: i64, readings: &[Reading], ledger: &Ledger, now: i64) -> Option<Forecast>
+struct CalibrationSample
+{
+    first: i64,
+    baseline: f64,
+    last: Reading,
+}
+
+impl CalibrationSample
+{
+    fn drop(&self) -> f64 { self.baseline - self.last.value }
+}
+
+#[derive(Default)]
+struct CalibrationSamples
+{
+    samples: Vec<CalibrationSample>,
+    segment_start: usize,
+    rebound: Option<CalibrationSample>,
+}
+
+impl CalibrationSamples
+{
+    fn finish_rebound(&mut self)
+    {
+        if let Some(sample) = self.rebound.take().filter(|sample| sample.drop() > 0.0)
+        {
+            self.samples.push(sample);
+        }
+    }
+
+    fn split(&mut self)
+    {
+        self.finish_rebound();
+        self.segment_start = self.samples.len();
+    }
+
+    fn rise_to(&mut self, point: Reading)
+    {
+        if self.rebound.is_none() && self.samples.len() > self.segment_start
+        {
+            self.rebound = self.samples.pop();
+        }
+        let Some(sample) = &mut self.rebound else { return };
+        // Reopen the previous drop so its recovered points and the intervening requests count once.
+        while sample.baseline < point.value && self.samples.len() > self.segment_start
+        {
+            *sample = self.samples.pop().expect("sample after calibration boundary");
+        }
+        sample.last = point;
+    }
+
+    fn fall(&mut self, sample: CalibrationSample)
+    {
+        if let Some(rebound) = &mut self.rebound
+        {
+            rebound.last = sample.last;
+            if rebound.drop() > 0.0 { self.finish_rebound(); }
+        }
+        else { self.samples.push(sample); }
+    }
+}
+
+fn calibration_samples(
+    readings: impl Iterator<Item = Reading>, ledger: &Ledger, group: &str, duration: i64,
+    cycle_start: i64, merge_rebounds: bool,
+) -> Vec<CalibrationSample>
+{
+    let mut samples = CalibrationSamples::default();
+    let mut anchor = None;
+    for point in readings
+    {
+        let Some(reset) = point.reset_at.filter(|reset| point.at < *reset && point.at >= reset - duration) else
+        {
+            anchor = None;
+            samples.split();
+            continue;
+        };
+        let Some((prior, prior_reset)): Option<(Reading, i64)> = anchor.replace((point, reset)) else { continue };
+        let same_window = same_reset(prior_reset, reset);
+        if !same_window || (prior.at < cycle_start && point.at >= cycle_start) { samples.split(); }
+        let first = if same_window
+        {
+            if point.value == prior.value
+            {
+                // Keep usage accumulated while a rounded percentage is on a plateau.
+                anchor = Some((prior, prior_reset));
+                continue;
+            }
+            prior.at + 1
+        }
+        else if prior.value == 100.0 && point.value < 100.0 &&
+            same_reset(prior_reset - duration, prior.at) && reset - duration <= prior_reset
+        {
+            // At full quota Antigravity advances resetAt on each poll until the first spend.
+            (prior.at + 1).max(reset - duration)
+        }
+        else { continue };
+        let drop = prior.value - point.value;
+        if first > point.at || ledger.has_gap(first, point.at) || point.value == 100.0
+        {
+            samples.split();
+            continue;
+        }
+        if drop > 0.0
+        {
+            if merge_rebounds && !ledger.events(group, first, point.at).iter().any(Request::billable)
+            {
+                // An unmatched drop cannot be attributed to the neighboring local requests.
+                samples.split();
+                continue;
+            }
+            samples.fall(CalibrationSample { first, baseline: prior.value, last: point });
+        }
+        else if merge_rebounds { samples.rise_to(point); }
+    }
+    samples.finish_rebound();
+    samples.samples
+}
+
+fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading], ledger: &Ledger, now: i64) -> Option<Forecast>
 {
     let minutes = window.minutes.filter(|n| matches!(n, 300 | 10_080))?;
     let duration = minutes as i64 * 60_000;
@@ -172,48 +293,21 @@ fn estimate(window: &QuotaWindow, observed: i64, readings: &[Reading], ledger: &
     let mut current = Calibration::default();
     let mut historical = Calibration::default();
     let mut validation = Validation::default();
-    let mut anchor: Option<Reading> = None;
     // A manual reset starts a new calibration at the next observed reading, even across cycles.
     // Cycle usage still includes all locally recorded requests since the actual quota reset.
     let calibration_start = window.forecast_reset_at.unwrap_or(ledger.since).max(ledger.since);
-    for &point in readings.iter().filter(|p| p.at >= calibration_start && p.at <= ledger.through && p.at <= observed)
+    let readings = readings.iter().copied().filter(|p| p.at >= calibration_start && p.at <= ledger.through && p.at <= observed);
+    for sample in calibration_samples(readings, ledger, &window.group, duration, start, tool == "antigravity")
     {
-        let Some(reset) = point.reset_at.filter(|reset| point.at < *reset && point.at >= reset - duration) else
-        {
-            anchor = None;
-            continue;
-        };
-        let prior = anchor.replace(point);
-        let Some(prior) = prior else { continue };
-        let prior_reset = prior.reset_at?;
-        let first = if same_reset(prior_reset, reset)
-        {
-            if point.value == prior.value
-            {
-                // Keep usage accumulated while a rounded percentage is on a plateau.
-                anchor = Some(prior);
-                continue;
-            }
-            prior.at + 1
-        }
-        else if prior.value == 100.0 && point.value < 100.0 &&
-            same_reset(prior_reset - duration, prior.at) && reset - duration <= prior_reset
-        {
-            // At full quota Antigravity advances resetAt on each poll until the first spend.
-            (prior.at + 1).max(reset - duration)
-        }
-        else { continue };
-        let drop = prior.value - point.value;
-        if drop <= 0.0 || first > point.at { continue; }
-        if ledger.has_gap(first, point.at) { continue; }
-        let work = Workload::from_requests(ledger.events(&window.group, first, point.at).iter());
+        let drop = sample.drop();
+        let work = Workload::from_requests(ledger.events(&window.group, sample.first, sample.last.at).iter());
         if work.calls == 0 { continue; }
-        if same_reset(reset, end) && first >= start
+        if sample.last.reset_at.is_some_and(|reset| same_reset(reset, end)) && sample.first >= start
         {
             validation.compare(&work, drop, &current, &historical);
             current.observe(&work, drop);
         }
-        else if point.at < start
+        else if sample.last.at < start
         {
             validation.compare(&work, drop, &historical, &Calibration::default());
             historical.observe(&work, drop);
@@ -230,16 +324,21 @@ fn estimate(window: &QuotaWindow, observed: i64, readings: &[Reading], ledger: &
     let mut result = Forecast {
         basis: "insufficient", observed_at: through, used_tokens: (through >= start).then_some(used.tokens),
         used_usd: used.usd.or_else(|| (!used.missing && through >= start).then_some(0.0)), missing_price: used.missing,
-        partial: gap || ledger.since > start, total_tokens: None, total_usd: None, model_mix_requests: None,
+        partial: gap || ledger.since > start, total_tokens: None, total_usd: None,
+        remaining_tokens: None, remaining_usd: None, model_mix_requests: None,
     };
     let Some((basis, calibration)) = calibration else { return Some(result) };
     let factor = 100.0 / calibration.points;
+    let remaining = window.remaining.clamp(0.0, 100.0);
+    let remaining_factor = remaining / calibration.points;
     result.basis = basis;
     result.total_tokens = Some((calibration.amount.tokens as f64 * factor).round() as u64);
+    result.remaining_tokens = Some((calibration.amount.tokens as f64 * remaining_factor).round() as u64);
     let missing_price = events.iter().any(|r| r.at >= calibration_start && r.billable() && r.amount.missing);
     if !missing_price && !calibration.amount.missing
     {
         result.total_usd = calibration.amount.usd.map(|usd| usd * factor);
+        result.remaining_usd = calibration.amount.usd.map(|usd| usd * remaining_factor);
     }
     if !validation.accepted() { return Some(result); }
     let as_of = observed.min(through);
@@ -249,16 +348,19 @@ fn estimate(window: &QuotaWindow, observed: i64, readings: &[Reading], ledger: &
     let Some(points) = current.predict_points(&historical, &recent) else { return Some(result) };
 
     // Only fill unobserved spend at the window average. Apply the recent mix to the remaining allowance.
-    let remaining = window.remaining.clamp(0.0, 100.0);
     let uncovered = (100.0 - remaining - current.points).max(0.0) / calibration.points;
     let mut recorded = Amount::default();
     for r in events.iter().take_while(|r| r.at <= as_of).filter(|r| r.billable()) { recorded.add(r.amount); }
     let past_tokens = current.amount.tokens as f64 + uncovered * calibration.amount.tokens as f64;
     let future = remaining / points;
-    result.total_tokens = Some((past_tokens.max(recorded.tokens as f64) + future * recent.amount.tokens as f64).round() as u64);
+    let future_tokens = future * recent.amount.tokens as f64;
+    result.remaining_tokens = Some(future_tokens.round() as u64);
+    result.total_tokens = Some((past_tokens.max(recorded.tokens as f64) + future_tokens).round() as u64);
     if result.total_usd.is_some()
     {
-        result.total_usd = calibration.amount.usd.zip(recent.amount.usd).map(|(cost, recent_cost)| {
+        let costs = calibration.amount.usd.zip(recent.amount.usd);
+        result.remaining_usd = costs.map(|(_, cost)| future * cost);
+        result.total_usd = costs.map(|(cost, recent_cost)| {
             let past = current.amount.usd.unwrap_or(0.0) + uncovered * cost;
             past.max(recorded.usd.unwrap_or(0.0)) + future * recent_cost
         });
@@ -284,7 +386,7 @@ pub(super) fn attach(history: &QuotaHistory, providers: &mut [ToolQuota], tools:
                 let key = QuotaKey::Window { tool: provider.tool.into(), group: window.group.clone(), minutes: window.minutes };
                 window.forecast_reset_at = resets.query_row(params![key.identity(), now - RETENTION_MS], |row| row.get(0)).optional()?;
                 let Some(ledger) = &ledger else { continue };
-                window.forecast = estimate(window, provider.observed_at, &quota_history::read(&tx, &key, now)?, ledger, now);
+                window.forecast = estimate(provider.tool, window, provider.observed_at, &quota_history::read(&tx, &key, now)?, ledger, now);
             }
         }
         Ok(())
@@ -304,6 +406,8 @@ pub(super) fn reset(history: &QuotaHistory, key: &QuotaKey, window: &mut QuotaWi
         forecast.basis = "insufficient";
         forecast.total_tokens = None;
         forecast.total_usd = None;
+        forecast.remaining_tokens = None;
+        forecast.remaining_usd = None;
         forecast.model_mix_requests = None;
     }
     Ok(())
