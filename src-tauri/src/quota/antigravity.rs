@@ -110,7 +110,9 @@ fn probe(
                 {
                     quota.plan = plan(&status);
                     let user = &status["userStatus"];
-                    quota.account = super::account_tag(user["userId"].as_str().or_else(|| user["email"].as_str()));
+                    let account = user["userId"].as_str().or_else(|| user["email"].as_str());
+                    quota.account = super::account_tag(account);
+                    quota.sync_account = super::sync_account("antigravity", account);
                 }
                 return Some(quota);
             }

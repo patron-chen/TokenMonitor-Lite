@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Deserialize;
 
 use crate::{
-    model::{output_rate, tool_for, Breakdown, DailyUsage, Period, Session, SessionMetrics, SessionModel, SessionPage, Summary, TokenCounts, Usage, PAGE_SIZE},
+    model::{output_rate, tool_for, DailyUsage, Period, Session, SessionMetrics, SessionModel, SessionPage, Summary, TokenCounts, Usage, PAGE_SIZE},
     sources::codex_index_id,
 };
 
@@ -293,6 +293,16 @@ fn replace_rows(
     tx.commit()
 }
 
+pub(crate) fn sessions_from_report(
+    report: Report, period: Period, limit: u32, price: impl Fn(&Entry) -> (Option<f64>, bool),
+) -> rusqlite::Result<SessionPage>
+{
+    let mut connection = Connection::open_in_memory()?;
+    connection.execute_batch(CREATE_SCHEMA)?;
+    replace_rows(&mut connection, period, "sync", 0, report, price)?;
+    read_sessions(&connection, period, "sync", None, "", 0, limit)
+}
+
 fn session_ref<'a>(tool: &str, id: &'a str) -> &'a str
 {
     if tool == "codex" { codex_index_id(id).unwrap_or(id) } else { id }
@@ -320,49 +330,14 @@ fn record_usage(row: &Row<'_>, column: usize) -> rusqlite::Result<Usage>
 
 fn summary(connection: &Connection, period: Period, range_key: &str) -> rusqlite::Result<Summary>
 {
-    let updated_at = snapshot_time(connection, period, range_key)?;
-    let mut summary = Summary { updated_at, ..Summary::default() };
-    if updated_at.is_none()
-    {
-        return Ok(summary);
-    }
+    let Some(updated_at) = snapshot_time(connection, period, range_key)? else { return Ok(Summary::default()) };
     let mut grouped = connection.prepare(&format!(
         "SELECT tool, model, {SUM_USAGE} FROM usage_entries WHERE period = ?1 GROUP BY tool, model"
     ))?;
     let items = grouped.query_map([period.key()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, record_usage(row, 2)?))
     })?;
-    let mut tools = HashMap::<String, Breakdown>::new();
-    let mut models = HashMap::<String, Breakdown>::new();
-    summary.usage.cost_usd = None;
-    for entry in items
-    {
-        let (tool, model, usage) = entry?;
-        summary.usage.add(usage);
-        let tool = tools.entry(tool.clone()).or_insert_with(|| Breakdown::new(tool, Usage::default()));
-        tool.usage.add(usage);
-        tool.models.push(Breakdown::new(model.clone(), usage));
-        let model = models.entry(model.clone()).or_insert_with(|| Breakdown::new(model, Usage::default()));
-        model.usage.add(usage);
-    }
-    if summary.usage.tokens == 0 && !summary.usage.missing_price
-    {
-        summary.usage.cost_usd = Some(0.0);
-    }
-    summary.tools = tools.into_values().collect();
-    summary.models = models.into_values().collect();
-    rank(&mut summary.tools);
-    rank(&mut summary.models);
-    for tool in &mut summary.tools
-    {
-        rank(&mut tool.models);
-    }
-    Ok(summary)
-}
-
-fn rank(items: &mut [Breakdown])
-{
-    items.sort_by(|first, second| second.usage.tokens.cmp(&first.usage.tokens).then_with(|| first.key.cmp(&second.key)));
+    Ok(Summary::from_models(updated_at, items.collect::<rusqlite::Result<Vec<_>>>()?))
 }
 
 fn split_names(value: String) -> Vec<String>
@@ -390,6 +365,8 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session>
         archived: false,
         activity: None,
         context: None,
+        device_id: None,
+        device_name: None,
     })
 }
 
@@ -454,7 +431,7 @@ fn read_sessions(
     let mut rows = statement.query_map(params![period.key(), filter, query, limit, u64::from(page) * u64::from(PAGE_SIZE)], read_session)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     read_metrics(connection, period, &mut rows)?;
-    Ok(SessionPage { rows, total, tools })
+    Ok(SessionPage { rows, total, tools, omitted: None })
 }
 
 #[cfg(test)]

@@ -8,11 +8,13 @@ import tools from './icons/views/tool.svg?url';
 import models from './icons/views/model.svg?url';
 import sessions from './icons/views/session.svg?url';
 import limits from './icons/views/limits.svg?url';
+import devices from './icons/views/devices.svg?url';
 import trends from './icons/views/trends.svg?url';
 import refresh from './icons/actions/refresh.svg?url';
 import settings from './icons/actions/settings.svg?url';
 import appearance from './icons/settings/appearance.svg?url';
 import collection from './icons/settings/collection.svg?url';
+import sync from './icons/settings/sync.svg?url';
 import network from './icons/settings/network.svg?url';
 import about from './icons/settings/about.svg?url';
 import search from './icons/actions/search.svg?url';
@@ -29,14 +31,15 @@ export const statisticsRangeLabels = (): Record<StatisticsRange, string> => ({
   last7: local(statisticsRangeTabLabels.last7, '7 天'),
   last30: local(statisticsRangeTabLabels.last30, '30 天')
 });
-export const icons = { home, tools, models, sessions, limits, trends, refresh, settings, appearance, collection, network, about, search, back, spinner };
-export const views: View[] = ['home', 'limits', 'tools', 'models', 'sessions'];
+export const icons = { home, tools, models, sessions, limits, trends, refresh, settings, appearance, collection, network, about, search, back, spinner, sync, devices };
+export const views: View[] = ['home', 'limits', 'tools', 'models', 'sessions', 'devices'];
 const viewLabels: Record<View, [string, string]> = {
   home: ['Home', '主页'],
   limits: ['Limits', '额度'],
   tools: ['Tools', '工具'],
   models: ['Models', '模型'],
-  sessions: ['Sessions', '会话']
+  sessions: ['Sessions', '会话'],
+  devices: ['Devices', '设备']
 };
 export const viewLabel = (view: View) => local(...viewLabels[view]);
 
@@ -114,6 +117,7 @@ export function splits(counts: Counts, format = number)
 export function sessionTitle(session: Session): string
 {
   if (session.title) return session.title;
+  if (session.deviceId) return local('Session', '会话') + ' ' + session.id.slice(0, 8);
   if (session.metrics.backgroundReview) return local('Guardian review', '后台审查');
   return session.metrics.workspace || (session.nativeId ?? session.id).slice(0, 12) || '—';
 }
@@ -228,7 +232,7 @@ export function sessionState(session: Session, now: number): NonNullable<Session
   return !session.archived && activity && now - activity.at <= 10 * 60_000 ? activity.state : 'idle';
 }
 
-export function sessionKey(value: { tool: string; id: string }): string
+export function sessionKey(value: { tool: string; id: string; deviceId?: string }): string
 {
-  return value.tool + ':' + value.id;
+  return (value.deviceId ? value.deviceId + ':' : '') + value.tool + ':' + value.id;
 }

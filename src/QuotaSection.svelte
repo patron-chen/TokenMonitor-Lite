@@ -1,17 +1,19 @@
 <script lang="ts">
-  import type { Quotas, ToolId } from './api';
+  import type { Quotas, RemoteQuota, ToolId } from './api';
   import { icons, local, toolInfo } from './display';
   import QuotaRows from './QuotaRows.svelte';
+  import SharedQuotaRows from './SharedQuotaRows.svelte';
 
   interface Props
   {
     data: Quotas | null;
     loading: boolean;
     now: number;
+    remote?: RemoteQuota[];
     openLimits: (tool?: ToolId) => void;
   }
 
-  let { data, loading, now, openLimits }: Props = $props();
+  let { data, loading, now, openLimits, remote = [] }: Props = $props();
 </script>
 
 <section class="home-section quota-section quota-jump"
@@ -42,7 +44,9 @@
         <QuotaRows {provider} {now} openTool={() => openLimits(provider.tool)} />
       </article>
     {/each}
-  {:else}
+  {/if}
+  <SharedQuotaRows readings={remote} {now} />
+  {#if !data?.tools.length && !remote.length}
     <p class="notice" role="status">{loading ? local('Reading tool quotas…', '正在读取工具额度…') :
       local('No tool quota available yet.', '暂无可读的工具额度。')}</p>
   {/if}

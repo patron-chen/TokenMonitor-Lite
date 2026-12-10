@@ -34,7 +34,8 @@
 {/snippet}
 
 <article class="usage-row" class:preview style:--row-ink={tool.color}>
-  <button class="usage-trigger session-trigger" type="button" onclick={() => open(row)} data-session-key={sessionKey(row)}>
+  <button class="usage-trigger session-trigger" type="button" onclick={() => open(row)} data-session-key={sessionKey(row)}
+    disabled={!!row.deviceId}>
     <div class="session-main">
       <div class="row-name">
         <span class="icon" style:--icon={'url(' + tool.icon + ')'} title={tool.name} aria-hidden="true"></span>
@@ -60,9 +61,10 @@
       <div class="session-subline">
         <span class="row-meta ellipsis">
           {#if !preview}{tool.name}{#if model || agents}{' · '}{/if}{/if}<SessionModel session={row} />
+          {#if row.deviceName}{#if model || !preview}{@render separator()}{/if}<span title={row.deviceName}>{row.deviceName}</span>{/if}
           {#if agents}{#if model}{@render separator()}{/if}<span class:ellipsis={preview}>{agents}</span>{/if}
           {#if age}
-            {#if model || agents}{@render separator()}{/if}<span class="session-age ellipsis" title={time(sessionTime)}>
+            {#if model || agents || row.deviceName}{@render separator()}{/if}<span class="session-age ellipsis" title={time(sessionTime)}>
               <span class="session-age-relative">{age}</span><span class="session-age-short">{shortSessionTime(sessionTime, now)}</span>
             </span>
           {/if}

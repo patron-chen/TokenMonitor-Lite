@@ -8,7 +8,7 @@ license = "MIT"
 tauri-build = { version = "2" }
 
 [dependencies]
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 iana-time-zone = "0.1"
 notify = "8"
@@ -16,6 +16,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 zstd = "0.13"
@@ -26,7 +27,8 @@ windows = { version = "0.62", features = [
 ] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
-  "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading",
+    "Win32_Networking_WinHttp", "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading",
   "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 

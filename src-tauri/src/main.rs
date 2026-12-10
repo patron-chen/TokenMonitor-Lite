@@ -18,6 +18,7 @@ mod quota_popup;
 mod session_metadata;
 mod settings;
 mod sources;
+mod sync;
 mod updates;
 
 use std::{fs, path::PathBuf, sync::{Arc, Mutex}, time::Instant};
@@ -273,13 +274,18 @@ fn set_preferences(
     {
         engine.settings_changed(period, previous.collection.tools != preferences.collection.tools);
     }
+    if previous.collection.tools != preferences.collection.tools || previous.quotas.tools != preferences.quotas.tools
+    {
+        app.state::<Arc<sync::Sync>>().sync_now();
+    }
     if previous.language != preferences.language
     {
         if let Some(tray) = app.tray_by_id("usage")
         {
             let chinese = preferences.language.resolve() == Language::Chinese;
             if let Ok(menu) = tray_menu(&app, chinese) { let _ = tray.set_menu(Some(menu)); }
-            let summary = engine.summary(Period::Today).unwrap_or_default();
+            let summary = app.state::<Arc<sync::Sync>>().summary(Period::Today)
+                .unwrap_or_else(|| engine.summary(Period::Today).unwrap_or_default());
             let _ = tray.set_tooltip(Some(tooltip(&summary, chinese)));
         }
     }
@@ -360,7 +366,9 @@ async fn get_quotas(app: AppHandle, mode: QuotaRefresh) -> Result<Quotas, String
     tauri::async_runtime::spawn_blocking(move || {
         let engine = app.state::<Arc<Engine>>();
         let settings = app.state::<Arc<PreferencesStore>>().get().quotas;
-        app.state::<Arc<QuotaCache>>().read(&engine.sources, settings, mode)
+        let snapshot = app.state::<Arc<QuotaCache>>().read(&engine.sources, settings, mode);
+        app.state::<Arc<sync::Sync>>().quota_changed();
+        snapshot
     }).await.map_err(|error| error.to_string())
 }
 
@@ -520,7 +528,10 @@ fn main()
             record_banked_reset_panel, get_quota_history, reset_quota_forecast,
             quota_popup::set_quota_popup, quota_popup::report_quota_popup, list_sessions, get_session_detail, refresh,
             updates::update_status, updates::check_updates, updates::download_update, updates::install_update,
-            updates::open_update_releases, proxy::get_proxy_settings, proxy::set_proxy_settings
+            updates::open_update_releases, proxy::get_proxy_settings, proxy::set_proxy_settings,
+            sync::get_sync_state, sync::test_sync_profile, sync::save_sync_profile, sync::activate_sync_profile,
+            sync::remove_sync_profile, sync::set_sync_device, sync::set_sync_titles, sync::sync_immediately,
+            sync::get_sync_view, sync::list_sync_sessions, sync::remove_sync_device
         ])
         .on_window_event(|window, event| {
             if window.label() == quota_popup::WINDOW
@@ -593,6 +604,7 @@ fn main()
             let display_cache = quotas.clone();
             let display_preferences = preferences.clone();
             let (sampler, usage_signal) = Sampler::start(quotas.clone(), preferences.clone(), move || {
+                if let Some(sync) = panel.try_state::<Arc<sync::Sync>>() { sync.quota_changed(); }
                 if panel.get_webview_window(WINDOW).is_some()
                 {
                     if let Some(snapshot) = display_cache.cached(display_preferences.get().quotas.tools)
@@ -601,13 +613,19 @@ fn main()
                     }
                 }
             })?;
-            app.manage(quotas);
+            app.manage(quotas.clone());
             app.manage(sampler);
-            let engine = Engine::start(&root, scanner_path()?, preferences, usage_signal, log.clone(), move |period, revision, today| {
+            let engine = Engine::start(&root, scanner_path()?, preferences.clone(), usage_signal, log.clone(), move |period, revision, today| {
+                if today.as_ref().is_some_and(|summary| !summary.refreshing && summary.failure.is_none() && summary.updated_at.is_some())
+                {
+                    if let Some(sync) = handle.try_state::<Arc<sync::Sync>>() { sync.usage_changed(); }
+                }
                 let callback_handle = handle.clone();
                 let _ = handle.run_on_main_thread(move || {
                     if let (Some(summary), Some(tray)) = (today, callback_handle.tray_by_id("usage"))
                     {
+                        let summary = callback_handle.try_state::<Arc<sync::Sync>>()
+                            .and_then(|sync| sync.summary(Period::Today)).unwrap_or(summary);
                         let language = callback_handle.state::<Arc<PreferencesStore>>().get().language;
                         let _ = tray.set_tooltip(Some(tooltip(&summary, language.resolve() == Language::Chinese)));
                     }
@@ -617,7 +635,23 @@ fn main()
                     }
                 });
             })?;
-            app.manage(Arc::new(engine));
+            let engine = Arc::new(engine);
+            app.manage(engine.clone());
+            let sync_handle = app.handle().clone();
+            let sync = sync::Sync::start(&root, engine, quotas, preferences, move || {
+                let handle = sync_handle.clone();
+                let _ = sync_handle.run_on_main_thread(move || {
+                    if handle.get_webview_window(WINDOW).is_some() { let _ = handle.emit_to(WINDOW, "sync-updated", ()); }
+                    if let Some(tray) = handle.tray_by_id("usage")
+                    {
+                        let summary = handle.try_state::<Arc<sync::Sync>>().and_then(|sync| sync.summary(Period::Today))
+                            .unwrap_or_else(|| handle.state::<Arc<Engine>>().summary(Period::Today).unwrap_or_default());
+                        let chinese = handle.state::<Arc<PreferencesStore>>().get().language.resolve() == Language::Chinese;
+                        let _ = tray.set_tooltip(Some(tooltip(&summary, chinese)));
+                    }
+                });
+            })?;
+            app.manage(sync);
             let menu = tray_menu(app.handle(), chinese)?;
             TrayIconBuilder::with_id("usage")
                 .icon(app.default_window_icon().expect("application icon").clone())
@@ -630,6 +664,7 @@ fn main()
                     "refresh" =>
                     {
                         app.state::<Arc<Engine>>().interact(Interaction::Refresh);
+                        app.state::<Arc<sync::Sync>>().sync_now();
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Ok(snapshot) = get_quotas(app.clone(), QuotaRefresh::Manual).await
@@ -694,6 +729,7 @@ fn main()
                 RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
                 RunEvent::ExitRequested { code: Some(code), .. } =>
                 {
+                    app.state::<Arc<sync::Sync>>().shutdown();
                     app.state::<Arc<Engine>>().shutdown();
                     app.state::<Sampler>().shutdown();
                     app.state::<Arc<AppLog>>().write(format_args!("shutdown code={code}"));

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{Days, NaiveDate, Utc, Weekday};
+use chrono::{Datelike, Days, NaiveDate, Utc, Weekday};
 use notify::{event::{CreateKind, ModifyKind, RemoveKind, RenameMode}, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -21,6 +21,7 @@ use crate::{
     quota::sampler::UsageSignal,
     settings::{CollectionSettings, PreferencesStore, ToolSelection},
     sources::Sources,
+    sync::data::{self, DailyModels, Sessions, UsageSnapshot, SESSION_LIMIT},
 };
 
 mod schedule;
@@ -42,6 +43,7 @@ enum Signal
 {
     Scan(Period),
     Activity(bool, mpsc::Sender<Result<Activity, String>>),
+    Sync(SyncScan),
     Wake,
     Interaction(Interaction),
     Resume,
@@ -52,6 +54,15 @@ enum Job
 {
     Scan(Period),
     Activity(bool, mpsc::Sender<Result<Activity, String>>),
+    Sync(SyncScan),
+}
+
+struct SyncScan
+{
+    titles: bool,
+    history: bool,
+    cancelled: Arc<AtomicBool>,
+    reply: mpsc::Sender<Result<UsageSnapshot, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +89,7 @@ pub struct Engine
     tray: Arc<Mutex<Option<tauri::Rect>>>,
     progress: Arc<Mutex<HashMap<Period, Progress>>>,
     watching: Arc<AtomicBool>,
+    sync_live: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -98,15 +110,16 @@ impl Engine
         let progress = Arc::new(Mutex::new(HashMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let watching = Arc::new(AtomicBool::new(false));
+        let sync_live = Arc::new(AtomicBool::new(false));
         let tray = Arc::new(Mutex::new(None));
         let worker = Worker {
             cache: cache.clone(), sources: sources.clone(), config, scanner,
-            preferences: preferences.clone(), watching: watching.clone(),
+            preferences: preferences.clone(), watching: watching.clone(), sync_live: sync_live.clone(),
             signals: signals.clone(), receiver, progress: progress.clone(), stopped: stopped.clone(), changed,
             tray: tray.clone(), samples, log,
         };
         let worker = thread::Builder::new().name("usage-scan".into()).spawn(move || worker.run())?;
-        let engine = Self { cache, sources, preferences, signals, tray, progress, watching, stopped, worker: Mutex::new(Some(worker)) };
+        let engine = Self { cache, sources, preferences, signals, tray, progress, watching, sync_live, stopped, worker: Mutex::new(Some(worker)) };
         engine.refresh(Period::Today);
         Ok(engine)
     }
@@ -219,6 +232,23 @@ impl Engine
         result.recv().map_err(|_| "Usage worker is unavailable.".to_string())?
     }
 
+    pub fn sync_snapshot(
+        &self, titles: bool, history: bool, cancelled: Arc<AtomicBool>,
+    ) -> mpsc::Receiver<Result<UsageSnapshot, String>>
+    {
+        let (reply, result) = mpsc::channel();
+        let _ = self.signals.send(Signal::Sync(SyncScan { titles, history, cancelled, reply }));
+        result
+    }
+
+    pub fn set_sync_live(&self, enabled: bool)
+    {
+        if self.sync_live.swap(enabled, Ordering::Relaxed) != enabled
+        {
+            let _ = self.signals.send(Signal::Wake);
+        }
+    }
+
     pub fn shutdown(&self)
     {
         self.stopped.store(true, Ordering::Relaxed);
@@ -294,6 +324,7 @@ struct Worker<F>
     scanner: PathBuf,
     preferences: Arc<PreferencesStore>,
     watching: Arc<AtomicBool>,
+    sync_live: Arc<AtomicBool>,
     signals: mpsc::Sender<Signal>,
     tray: Arc<Mutex<Option<tauri::Rect>>>,
     samples: UsageSignal,
@@ -352,7 +383,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
             }
             let now = Instant::now();
             let pending = *writes.lock().expect("watch timing");
-            let watch_due = pending.filter(|_| work.schedule.active()).map(Writes::due);
+            let watch_due = work.watch_deadline(pending, self.sync_live.load(Ordering::Relaxed));
             if watch_due.is_some_and(|when| when <= now) { work.scan(Period::Today); }
             let needs_scan = pending.is_some() || !self.watching.load(Ordering::Relaxed);
             if work.check_tray(now, settings, needs_scan) && preferences.quotas.tools.any()
@@ -373,6 +404,15 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
                     Job::Activity(force, reply) =>
                     {
                         let _ = reply.send(self.scan_activity(force, settings.tools));
+                        continue;
+                    }
+                    Job::Sync(request) =>
+                    {
+                        if !request.cancelled.load(Ordering::Relaxed)
+                        {
+                            let result = self.scan_sync(settings.tools, &request);
+                            let _ = request.reply.send(result);
+                        }
                         continue;
                     }
                 };
@@ -514,6 +554,78 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
         };
         Ok(Activity { today: date, days })
     }
+
+    fn scan_sync(&self, tools: ToolSelection, request: &SyncScan) -> Result<UsageSnapshot, String>
+    {
+        let now = Utc::now();
+        let span = Span::new(Period::Today, now, system_zone(), Weekday::Mon);
+        let day = span.start.expect("today");
+        let mut snapshot = UsageSnapshot {
+            observed_at: now.timestamp_millis(), zone: span.zone.to_string(), day, days: Vec::new(),
+            total: Vec::new(), today_sessions: Sessions::default(), month_sessions: Sessions::default(),
+            activity: None,
+        };
+        let dates = (0..31).map(|offset| day - Days::new(offset));
+        if !tools.any()
+        {
+            snapshot.days = dates.map(|date| DailyModels { date, rows: Vec::new() }).collect();
+            snapshot.activity = Some(Vec::new());
+            return Ok(snapshot);
+        }
+        let mut command = scanner_command(&self.scanner, &self.config, &self.sources, &span, tools, false);
+        let month = day.with_day(1).expect("month start");
+        command.args(["--window", "total::", "--window", &format!("month:{month}:{day}")]);
+        for date in dates.clone()
+        {
+            command.args(["--window", &format!("d{date}:{date}:{date}")]);
+        }
+        let result: WindowReport = run_scan_until(command, || {
+            self.stopped.load(Ordering::Relaxed) || request.cancelled.load(Ordering::Relaxed)
+        })?;
+        if result.schema_version != 1 { return Err("Unsupported scanner window report.".into()); }
+        let mut windows = result.windows;
+        let prices = Pricing::load();
+        let mut window = |name: &str| windows.remove(name).ok_or_else(|| "Incomplete scanner window report.".to_string());
+        snapshot.total = data::models(&window("total")?, &prices);
+        for date in dates
+        {
+            let report = window(&format!("d{date}"))?;
+            snapshot.days.push(DailyModels { date, rows: data::models(&report, &prices) });
+            if date == day
+            {
+                snapshot.today_sessions = self.sync_sessions(report, Period::Today, &prices, request.titles)?;
+            }
+        }
+        snapshot.month_sessions = self.sync_sessions(window("month")?, Period::Month, &prices, request.titles)?;
+        snapshot.activity = self.scan_activity(request.history, tools).ok()
+            .filter(|series| series.today == day.to_string()).map(|series| series.days);
+        Ok(snapshot)
+    }
+
+    fn sync_sessions(&self, mut report: Report, period: Period, prices: &Pricing, titles: bool) -> Result<Sessions, String>
+    {
+        if titles
+        {
+            self.sources.fill_codex_titles(&mut report.sessions);
+            self.sources.fill_antigravity_titles(&mut report.sessions);
+        }
+        else
+        {
+            for row in &mut report.sessions { row.title = None; }
+        }
+        let page = crate::cache::sessions_from_report(report, period, SESSION_LIMIT, |entry| prices.cost(entry))
+            .map_err(|_| "Could not prepare the shared session summaries.".to_string())?;
+        let omitted = page.total.saturating_sub(page.rows.len() as u64);
+        Ok(Sessions { rows: page.rows.into_iter().map(Into::into).collect(), omitted })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowReport
+{
+    schema_version: u32,
+    windows: HashMap<String, Report>,
 }
 
 #[derive(Deserialize)]
@@ -549,6 +661,12 @@ impl Work
         Self { jobs: VecDeque::new(), schedule: Schedule::new(Instant::now()), invalidated: false }
     }
 
+    fn watch_deadline(&self, pending: Option<Writes>, sync_live: bool) -> Option<Instant>
+    {
+        // A headless tray client should still publish log changes in Live mode.
+        pending.filter(|_| self.schedule.active() || sync_live).map(Writes::due)
+    }
+
     fn receive(&mut self, signal: Signal, samples: &UsageSignal) -> bool
     {
         match signal
@@ -558,6 +676,7 @@ impl Work
             Signal::Resume => self.invalidate(),
             Signal::Scan(period) => self.scan(period),
             Signal::Activity(force, reply) => self.jobs.push_back(Job::Activity(force, reply)),
+            Signal::Sync(request) => self.jobs.push_back(Job::Sync(request)),
             Signal::Interaction(event) =>
             {
                 let active = self.schedule.active();
@@ -727,7 +846,12 @@ fn scanner_command(scanner: &Path, config: &Path, sources: &Sources, span: &Span
     command
 }
 
-fn run_scan<T: DeserializeOwned + Send>(mut command: Command, stopped: &AtomicBool) -> Result<T, String>
+fn run_scan<T: DeserializeOwned + Send>(command: Command, stopped: &AtomicBool) -> Result<T, String>
+{
+    run_scan_until(command, || stopped.load(Ordering::Relaxed))
+}
+
+fn run_scan_until<T: DeserializeOwned + Send>(mut command: Command, stopped: impl Fn() -> bool) -> Result<T, String>
 {
     let mut child = command.spawn().map_err(|_| "Could not start the bundled Tokscale scanner.".to_string())?;
     let stdout = child.stdout.take().expect("piped stdout");
@@ -745,7 +869,7 @@ fn run_scan<T: DeserializeOwned + Send>(mut command: Command, stopped: &AtomicBo
         let started = Instant::now();
         let result = loop
         {
-            if stopped.load(Ordering::Relaxed) || started.elapsed() > SCAN_TIMEOUT
+            if stopped() || started.elapsed() > SCAN_TIMEOUT
             {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -859,7 +983,8 @@ mod tests
             cache: Cache::new(file.clone()).unwrap(),
             preferences: Arc::new(PreferencesStore::load(&root)),
             signals,
-            tray: Arc::default(), progress: Arc::default(), watching: Arc::default(), stopped: Arc::default(),
+            tray: Arc::default(), progress: Arc::default(), watching: Arc::default(), sync_live: Arc::default(),
+            stopped: Arc::default(),
             worker: Mutex::new(None),
         };
         let span = current_span(Period::Today);
@@ -926,6 +1051,17 @@ mod tests
         assert!(!work.check_tray(start + Duration::from_secs(239), settings, true));
         assert!(work.check_tray(start + Duration::from_secs(240), settings, true));
         assert!(work.jobs.is_empty());
+    }
+
+    #[test]
+    fn live_hub_mode_scans_pending_log_changes_while_the_tray_is_idle()
+    {
+        let now = Instant::now();
+        let pending = Some(Writes { first: now, last: now });
+        let work = Work::new();
+        assert_eq!(work.watch_deadline(pending, false), None);
+        assert_eq!(work.watch_deadline(pending, true), Some(now + QUIET));
+        assert_eq!(work.watch_deadline(None, true), None);
     }
 
     #[test]

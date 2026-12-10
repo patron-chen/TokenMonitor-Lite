@@ -2,7 +2,8 @@
   import { onMount, tick } from 'svelte';
   import { backend, defaultPreferences, emptySessions, pageSize, toolIds } from './api';
   import type { Activity, Appearance, Backdrop, CodexResetForecast, CollectionStatus, Detail, Period,
-    Preferences, QuotaRefresh, Quotas, Session, SessionKey, SettingsSection, StatisticsRange, Summary, UiLanguage, View, ViewState } from './api';
+    Preferences, QuotaRefresh, Quotas, Session, SessionKey, SettingsSection, StatisticsRange, Summary,
+    SyncDeviceUsage, SyncState, SyncView, UiLanguage, View, ViewState } from './api';
   import { cacheHitLabel, callLabel, compact, cost, effortTitle, icons, local, modelIcon, number, requestPerformanceParts,
     sessionActivityParts, sessionKey, sessionModelLabel, sessionTitle, shortSessionTime, splits,
     statisticsRangeTabLabels, time, toolInfo, viewLabel, views } from './display';
@@ -16,6 +17,8 @@
   import SessionModel from './SessionModel.svelte';
   import Pager from './Pager.svelte';
   import SettingsPanel from './SettingsPanel.svelte';
+  import DevicesView from './DevicesView.svelte';
+  import SharedQuotaRows from './SharedQuotaRows.svelte';
 
   const initial: ViewState = {
     period: 'today', view: 'home', fromHome: false, tool: null, query: '',
@@ -33,6 +36,10 @@
   let systemLanguage = $state<UiLanguage>();
   let settingsOpen = $state(false);
   let settingsSection = $state<SettingsSection | null>('appearance');
+  let syncState = $state<SyncState | null>(null);
+  let syncScope = $state('all');
+  let syncView = $state<SyncView | null>(null);
+  let syncRequest = 0;
   let settingsButton: HTMLButtonElement | undefined = $state();
   let settingsBack: HTMLButtonElement | undefined = $state();
   let settingsSaving = $state(false);
@@ -89,8 +96,14 @@
   let antigravityWithoutUsage = $derived(summary?.updatedAt && summary.antigravityLocal &&
     !summary.tools.some(row => row.key === 'antigravity'));
   let quotaVisible = $derived(!settingsOpen && !route.selection && (route.view === 'home' || route.view === 'limits'));
+  let visibleViews = $derived(syncState?.active ? views : views.filter(view => view !== 'devices'));
+  let remoteQuotas = $derived(syncState?.active && syncScope !== 'local' ? syncView?.remoteQuotas ?? [] : []);
+  let shownActivity = $derived(syncState?.active && syncScope !== 'local'
+    ? syncView?.activity ?? (syncScope === 'all' && !syncView?.summary ? activity : null) : activity);
   let shownQuotas = $derived(quotas && {
-    ...quotas, tools: quotas.tools.filter(provider => preferences.quotas.tools[provider.tool])
+    ...quotas, tools: quotas.tools.filter(provider => preferences.quotas.tools[provider.tool]
+      && (!syncState?.active || syncScope === 'local'
+        || (syncScope === 'all' && (!syncView || syncView.localTools.includes(provider.tool)))))
   });
   let codexResetForecastVisible = $derived(
     !settingsOpen && !route.selection && route.view === 'limits'
@@ -169,6 +182,11 @@
     let disposed = false;
     let unsubscribe: (() => void) | undefined;
     let unsubscribeForecast: (() => void) | undefined;
+    let unsubscribeSync: (() => void) | undefined;
+    backend.syncUpdated(() => { if (ready) void loadSyncState(); }).then(unlisten => {
+      if (disposed) unlisten();
+      else unsubscribeSync = unlisten;
+    }).catch(() => {});
     backend.forecastUpdated(snapshot => {
       if (ready && quotaVisible) applyQuotas(snapshot);
     }).then(unlisten => {
@@ -185,12 +203,17 @@
     }).catch(() => {});
     void initialize();
     const displayClock = setInterval(() => {
-      if (ready) now = Date.now();
+      if (ready)
+      {
+        now = Date.now();
+        if (syncState?.active && !settingsOpen && !route.selection && syncScope !== 'local') void refreshScreen(true);
+      }
     }, 30_000);
     return () => {
       disposed = true;
       unsubscribe?.();
       unsubscribeForecast?.();
+      unsubscribeSync?.();
       clearInterval(displayClock);
       [rememberTimer, searchTimer, hoverTimer, holdTimer].forEach(clearTimeout);
     };
@@ -200,7 +223,7 @@
   {
     try
     {
-      const previous = await backend.view();
+      const [previous, sync] = await Promise.all([backend.view(), backend.syncState().catch(() => null)]);
       preferences = {
         ...defaultPreferences,
         ...previous.preferences,
@@ -213,6 +236,8 @@
         route = { ...initial, ...previous.view };
         if (periodSlot === 1) route.period = middlePeriod;
       }
+      syncState = sync;
+      if (!sync?.active && route.view === 'devices') route.view = 'home';
       backdrop = previous.backdrop;
       appearance = previous.appearance;
       activity = previous.cachedActivity ?? null;
@@ -238,6 +263,46 @@
     if (route.selection) return;
     if (route.view === 'home') void loadActivity();
     if (quotaVisible) void loadQuotas();
+  }
+
+  async function loadSyncState()
+  {
+    const request = ++syncRequest;
+    const next = await backend.syncState().catch(() => null);
+    if (next && request === syncRequest) applySyncState(next);
+  }
+
+  function applySyncState(next: SyncState)
+  {
+    const previous = syncState;
+    const previousUrl = previous?.profiles.find(profile => profile.id === previous.active)?.url;
+    const nextUrl = next.profiles.find(profile => profile.id === next.active)?.url;
+    syncState = next;
+    if (previous?.active !== next.active || previousUrl !== nextUrl
+      || (syncScope !== 'all' && syncScope !== 'local' && !next.devices.some(device => device.id === syncScope)))
+    {
+      syncScope = 'all';
+      syncView = null;
+      route.page = 0;
+    }
+    if (!next.active && route.view === 'devices') route.view = 'home';
+    if (ready && !settingsOpen && !route.selection && (next.active || previous?.active)) void refreshScreen();
+  }
+
+  function selectScope(scope: string)
+  {
+    syncScope = scope;
+    syncView = null;
+    route.page = 0;
+    route.expanded = null;
+    resetViewport();
+    void refreshScreen();
+  }
+
+  async function showDevice(device: SyncDeviceUsage)
+  {
+    await chooseView('home');
+    selectScope(device.local ? 'local' : device.id);
   }
 
   function localDay()
@@ -387,6 +452,7 @@
   {
     settingsSection = section;
     if (section === 'collection') void loadCollection();
+    if (section === 'sync') void loadSyncState();
   }
 
   async function toggleSettings()
@@ -403,6 +469,7 @@
     else
     {
       settingsOpen = false;
+      void refreshScreen();
       loadViewExtras();
       await tick();
       if (viewport) viewport.scrollTop = route.selection ? route.detailScroll : route.scroll;
@@ -513,12 +580,15 @@
   {
     const request = ++summaryRequest;
     const period = route.period;
+    const scope = route.selection ? 'local' : syncScope;
     try
     {
-      const data = await backend.summary(period);
+      const shared = syncState?.active ? await backend.syncView(period, scope) : null;
+      const data = shared?.summary ?? (scope === 'all' || scope === 'local' ? await backend.summary(period) : null);
       if (request !== summaryRequest || period !== route.period) return;
-      const changed = summary?.updatedAt !== data.updatedAt;
+      const changed = summary?.updatedAt !== data?.updatedAt;
       summary = data;
+      syncView = shared;
       error = null;
       if (fromUpdate && !changed) return;
       if (route.selection) await loadDetail(fromUpdate);
@@ -540,7 +610,13 @@
       return;
     }
     const period = route.period;
-    const data = await backend.sessions(period, home ? null : route.tool, home ? '' : route.query, home ? 0 : route.page, home);
+    const tool = home ? null : route.tool;
+    const query = home ? '' : route.query;
+    const page = home ? 0 : route.page;
+    const sharedPeriod = period === 'today' || period === 'month';
+    const data = syncState?.active && syncScope !== 'local' && (sharedPeriod || syncScope !== 'all')
+      ? await backend.syncSessions(period, syncScope, tool, query, page, home)
+      : await backend.sessions(period, tool, query, page, home);
     if (request !== listRequest || period !== route.period) return;
     if (!home && route.tool && !data.tools.includes(route.tool))
     {
@@ -669,7 +745,7 @@
   function cycleView()
   {
     if (held) { held = false; return; }
-    const next = views[(views.indexOf(route.view) + 1) % views.length];
+    const next = visibleViews[(visibleViews.indexOf(route.view) + 1) % visibleViews.length];
     void chooseView(next);
   }
 
@@ -799,6 +875,7 @@
 
   async function openSession(row: Session)
   {
+    if (row.deviceId) return;
     copyResult = null;
     route.scroll = viewport?.scrollTop ?? 0;
     route.selection = { id: row.id, tool: row.tool };
@@ -866,6 +943,7 @@
     if (codexResetForecastVisible) void loadCodexResetForecast(true);
     try
     {
+      if (syncState?.active) await backend.syncNow();
       await backend.refresh(route.period);
       if (!route.selection && route.view === 'home') void loadActivity(true);
       await refreshScreen(true);
@@ -915,7 +993,7 @@
   </header>
 
   {#if settingsOpen}
-    <SettingsPanel bind:appearance {backdrop} {preferences} section={settingsSection} {collection}
+    <SettingsPanel bind:appearance {backdrop} {preferences} section={settingsSection} {collection} {syncState} {applySyncState} {now}
       busy={{ settings: settingsSaving, collection: collectionLoading }}
       errors={{ settings: settingsError, appearance: appearanceError, collection: collectionError }}
       selectSection={selectSettingsSection} {saveAppearance} setPreferences={savePreferences} {refreshCollection} />
@@ -946,6 +1024,23 @@
       {/if}
     </div>
   </section>
+
+  {#if syncState?.active && !route.selection}
+    <div class="sync-scope">
+      <span class="sync-dot" class:online={syncState.phase === 'connected'} aria-hidden="true"></span>
+      <select aria-label={local('Usage by device', '按设备查看用量')} value={syncScope}
+        onchange={event => selectScope(event.currentTarget.value)}>
+        <option value="all">{local('All devices', '全部设备')}</option>
+        <option value="local">{local('This device', '本机')}</option>
+        {#each syncState.devices.filter(device => !device.local) as device (device.id)}
+          <option value={device.id}>{device.name}</option>
+        {/each}
+      </select>
+      {#if syncState.phase !== 'connected'}
+        <span class="row-meta">{syncState.phase === 'connecting' ? local('Connecting', '连接中') : local('Offline', '离线')}</span>
+      {/if}
+    </div>
+  {/if}
 
   {#if error || summary?.failure}
     <p class="notice error" role="status">{error ? local(...error) : isChinese() ? '扫描失败，点击刷新重试。' : summary?.failure}</p>
@@ -985,7 +1080,7 @@
 
   <div class="viewport" bind:this={viewport} onscroll={captureScroll}>
     {#if !route.selection && route.view === 'home'}
-      <QuotaSection data={shownQuotas} loading={!!quotaLoading} {now}
+      <QuotaSection data={shownQuotas} remote={remoteQuotas} loading={!!quotaLoading} {now}
         openLimits={tool => chooseView('limits', true, tool ?? null)} />
     {/if}
     {#if route.selection}
@@ -1065,11 +1160,16 @@
       {/if}
     {:else if !summary?.updatedAt}
       {#if !error && !summary?.failure}<p class="notice" role="status">{local('Reading local usage…', '正在读取本地用量…')}</p>{/if}
+    {:else if route.view === 'devices'}
+      <DevicesView devices={syncView?.devices ?? []} {now} open={showDevice} />
     {:else if route.view === 'limits'}
-      <QuotaView data={shownQuotas} loading={!!quotaLoading} {now} focusTool={route.expanded}
+      {#if shownQuotas?.tools.length || !remoteQuotas.length}
+        <QuotaView data={shownQuotas} loading={!!quotaLoading} {now} focusTool={route.expanded}
         tracked={preferences.collection.tools} fontScale={appearance.fontScale}
         codexResetForecastEnabled={preferences.quotas.codexResetForecast}
         {codexResetForecast} {codexResetForecastBusy} onUpdate={applyQuotas} />
+      {/if}
+      <SharedQuotaRows readings={remoteQuotas} {now} />
     {:else if route.view === 'tools'}
       <BreakdownRows rows={summary.tools} kind="tool" mode={route.toolMode} expanded={route.expanded} activate={expand} />
       {#if antigravityWithoutUsage}
@@ -1083,6 +1183,11 @@
       <BreakdownRows rows={summary.models} toolRows={summary.tools} kind="model" expanded={route.expanded} activate={expand} />
       {#if !summary.models.length}<p class="notice">{local('No recorded usage in this period.', '该周期暂无可读用量。')}</p>{/if}
     {:else if route.view === 'sessions'}
+      {#if syncState?.active && syncScope !== 'local' && route.period === 'allTime'}
+        <p class="notice">{local('Remote session summaries are available in DAY and MONTH.', '远端会话摘要可在 DAY 和 MONTH 查看。')}</p>
+      {:else if sessions.omitted}
+        <p class="notice">{local('Showing recent synced sessions.', '仅显示近期同步会话。')}</p>
+      {/if}
       {#each sessions.rows as row (sessionKey(row))}
         <SessionRow {row} maximum={maxSession} open={openSession} {now} />
       {/each}
@@ -1109,8 +1214,8 @@
         </section>
       {/if}
     {/if}
-    {#if !route.selection && route.view === 'home' && (activity || summary?.updatedAt)}
-      <HomeHistory data={activity} failed={activityError} />
+    {#if !route.selection && route.view === 'home' && (shownActivity || summary?.updatedAt)}
+      <HomeHistory data={shownActivity} failed={activityError && (!syncState?.active || syncScope === 'local')} />
       {#if summary?.updatedAt && preferences.homeSessionCount > 0 && sessions.rows.length}
         <section class="home-section">
           <button class="section-link" onclick={() => chooseView('sessions', true)}>{viewLabel('sessions')}
@@ -1164,7 +1269,7 @@
       {#if viewMenu}
         <div class="glass-menu view-menu" id="view-menu" role="menu" tabindex="-1" aria-label={local('Choose view', '选择视图')}
           onkeydown={event => menusKeydown(event, disclosure)}>
-          {#each views as view (view)}
+          {#each visibleViews as view (view)}
             <button role="menuitemradio" aria-checked={view === route.view} onclick={async () => {
               await chooseView(view);
               disclosure?.focus();

@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 
 export type Period = 'today' | 'month' | 'week' | 'last7' | 'last30' | 'allTime';
 export type StatisticsRange = Extract<Period, 'week' | 'last7' | 'last30'>;
-export type View = 'home' | 'limits' | 'tools' | 'models' | 'sessions';
+export type View = 'home' | 'limits' | 'tools' | 'models' | 'sessions' | 'devices';
 export type Sort = 'newest' | 'tokens';
 export type ToolMode = 'tokens' | 'models';
 export type Backdrop = 'none' | 'system' | 'accent';
@@ -14,7 +14,7 @@ export type Cadence = 'live' | '5m' | '15m' | '30m';
 export type QuotaRefresh = 'ifStale' | 'panel' | 'manual';
 export type UiLanguage = 'en' | 'zh-CN';
 export type Language = 'system' | UiLanguage;
-export type SettingsSection = 'appearance' | 'collection' | 'quotas' | 'network' | 'about';
+export type SettingsSection = 'appearance' | 'collection' | 'quotas' | 'sync' | 'network' | 'about';
 
 export interface Preferences
 {
@@ -109,6 +109,36 @@ export interface Summary
 export interface DailyUsage { date: string; tokens: number }
 export interface Activity { today: string; days: DailyUsage[] }
 
+export type SyncPhase = 'local' | 'connecting' | 'connected' | 'offline';
+export interface HubProfile { id: string; name: string; url: string }
+export interface HubProfileDraft { id: string | null; name: string; url: string; secret: string }
+export interface SyncDevice { id: string; name: string; lastUpload: number | null; online: boolean; local: boolean }
+export interface SyncDeviceUsage extends SyncDevice { summary: Summary | null }
+export interface SyncState
+{
+  active: string | null;
+  profiles: HubProfile[];
+  deviceId: string;
+  deviceName: string;
+  intervalMs: number;
+  phase: SyncPhase;
+  error: string | null;
+  lastUpload: number | null;
+  titlesAllowed: boolean;
+  shareTitles: boolean;
+  cleanupPending: boolean;
+  devices: SyncDevice[];
+}
+export interface RemoteQuota extends ToolQuota { deviceId: string; deviceName: string }
+export interface SyncView
+{
+  summary: Summary | null;
+  activity: Activity | null;
+  devices: SyncDeviceUsage[];
+  remoteQuotas: RemoteQuota[];
+  localTools: ToolId[];
+}
+
 export interface QuotaWindow
 {
   group: string;
@@ -199,6 +229,8 @@ export interface SessionMetrics
 
 export interface Session extends SessionKey
 {
+  deviceId?: string;
+  deviceName?: string;
   title: string;
   models: string[];
   modelUsage: { model: string; tokens: number }[];
@@ -215,6 +247,7 @@ export interface Session extends SessionKey
 
 export interface SessionPage
 {
+  omitted?: number;
   rows: Session[];
   total: number;
   tools: string[];
@@ -299,6 +332,19 @@ export const backend = {
   collection: () => invoke<CollectionStatus>('get_collection_status'),
   proxySettings: () => invoke<ProxyStatus>('get_proxy_settings'),
   saveProxySettings: (settings: ProxySettings) => invoke<ProxyStatus>('set_proxy_settings', { settings }),
+  syncState: () => invoke<SyncState>('get_sync_state'),
+  syncUpdated: (callback: () => void) => listen('sync-updated', callback),
+  testSyncProfile: (draft: HubProfileDraft) => invoke<{ titlesAllowed: boolean }>('test_sync_profile', { draft }),
+  saveSyncProfile: (draft: HubProfileDraft) => invoke<SyncState>('save_sync_profile', { draft }),
+  activateSyncProfile: (id: string | null) => invoke<SyncState>('activate_sync_profile', { id }),
+  removeSyncProfile: (id: string) => invoke<SyncState>('remove_sync_profile', { id }),
+  setSyncDevice: (name: string, intervalMs: number) => invoke<SyncState>('set_sync_device', { name, intervalMs }),
+  setSyncTitles: (enabled: boolean) => invoke<SyncState>('set_sync_titles', { enabled }),
+  syncNow: () => invoke<void>('sync_immediately'),
+  syncView: (period: Period, scope: string) => invoke<SyncView>('get_sync_view', { period, scope }),
+  syncSessions: (period: Period, scope: string, tool: string | null, query: string, page: number, preview: boolean) =>
+    invoke<SessionPage>('list_sync_sessions', { period, scope, tool, query, page, preview }),
+  removeSyncDevice: (profileId: string, id: string) => invoke<void>('remove_sync_device', { profileId, id }),
   updateStatus: () => invoke<UpdateStatus>('update_status'),
   checkUpdates: () => invoke<void>('check_updates'),
   downloadUpdate: () => invoke<void>('download_update'),

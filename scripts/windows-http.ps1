@@ -146,7 +146,7 @@ function Invoke-LiteCurlRequest([uri]$Uri, $Headers, [string]$Proxy, [string]$Ou
     {
         'header = ' + (ConvertTo-CurlConfigValue ('{0}: {1}' -f $header.Key, $header.Value))
     })
-    if ($Method -eq 'POST') { $config += 'data-raw = ' + (ConvertTo-CurlConfigValue $Body) }
+    if ($Method -in 'POST', 'PUT') { $config += 'data-raw = ' + (ConvertTo-CurlConfigValue $Body) }
     $configBytes = [Text.Encoding]::UTF8.GetBytes(($config -join [Environment]::NewLine) + [Environment]::NewLine)
     # .NET Framework prepends the console encoding's BOM to redirected stdin, corrupting the first header.
     if ([Console]::InputEncoding.CodePage -eq 65001) { [Console]::InputEncoding = [Text.UTF8Encoding]::new($false) }
@@ -215,7 +215,7 @@ function Invoke-LiteCurlRequest([uri]$Uri, $Headers, [string]$Proxy, [string]$Ou
 
 function Invoke-LiteHttpRequest(
     [uri]$Uri, $Headers = @{}, [string]$OutFile, [int]$MaxBytes,
-    [ValidateSet('GET', 'POST')][string]$Method = 'GET', [string]$Body, [int]$TimeoutMs = 5000, [switch]$LocalServiceCertificate,
+    [ValidateSet('GET', 'POST', 'PUT', 'DELETE')][string]$Method = 'GET', [string]$Body, [int]$TimeoutMs = 5000, [switch]$LocalServiceCertificate,
     [scriptblock]$Trace)
 {
     $ErrorActionPreference = 'Stop'
@@ -267,7 +267,7 @@ function Invoke-LiteHttpRequest(
         $request.SetRequestHeader($header.Key, $header.Value)
     }
     if ($Trace) { & $Trace "winhttp phase=send timeout_ms=$TimeoutMs" }
-    if ($Method -eq 'POST') { $request.Send([Text.Encoding]::UTF8.GetBytes($Body)) }
+    if ($Method -in 'POST', 'PUT') { $request.Send([Text.Encoding]::UTF8.GetBytes($Body)) }
     else { $request.Send() }
     if ($external)
     {

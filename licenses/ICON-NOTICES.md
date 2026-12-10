@@ -29,6 +29,7 @@ Sources:
   - settings/appearance.svg: palette
   - settings/plugins.svg: puzzle
   - views/home.svg: house
+  - views/devices.svg: monitor
   - views/session.svg: messages-square
   - views/trends.svg: chart-no-axes-combined
   - views/model.svg: atom

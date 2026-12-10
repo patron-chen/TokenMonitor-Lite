@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, Days, LocalResult, NaiveDate, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -150,7 +152,7 @@ impl TokenCounts
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage
 {
@@ -210,7 +212,37 @@ pub struct Summary
     pub antigravity_pb_only: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+impl Summary
+{
+    pub fn from_models(updated_at: i64, rows: impl IntoIterator<Item = (String, String, Usage)>) -> Self
+    {
+        let mut summary = Self { updated_at: Some(updated_at), ..Self::default() };
+        let mut tools = HashMap::<String, Breakdown>::new();
+        let mut models = HashMap::<String, Breakdown>::new();
+        for (tool, model, usage) in rows
+        {
+            summary.usage.add(usage);
+            let tool = tools.entry(tool.clone()).or_insert_with(|| Breakdown::new(tool, Usage::default()));
+            tool.usage.add(usage);
+            tool.models.push(Breakdown::new(model.clone(), usage));
+            models.entry(model.clone()).or_insert_with(|| Breakdown::new(model, Usage::default())).usage.add(usage);
+        }
+        if summary.usage.tokens == 0 && !summary.usage.missing_price { summary.usage.cost_usd = Some(0.0); }
+        summary.tools = tools.into_values().collect();
+        summary.models = models.into_values().collect();
+        rank(&mut summary.tools);
+        rank(&mut summary.models);
+        for tool in &mut summary.tools { rank(&mut tool.models); }
+        summary
+    }
+}
+
+fn rank(items: &mut [Breakdown])
+{
+    items.sort_by(|a, b| b.usage.tokens.cmp(&a.usage.tokens).then_with(|| a.key.cmp(&b.key)));
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub struct DailyUsage
 {
     pub date: String,
@@ -243,6 +275,10 @@ pub struct Session
     pub archived: bool,
     pub activity: Option<SessionActivity>,
     pub context: Option<SessionContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     #[serde(skip)]
     pub sources: Vec<String>,
 }
@@ -303,6 +339,8 @@ pub struct SessionPage
     pub rows: Vec<Session>,
     pub total: u64,
     pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<u64>,
 }
 
 pub const PAGE_SIZE: u32 = 100;

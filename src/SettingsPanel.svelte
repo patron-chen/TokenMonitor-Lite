@@ -1,10 +1,11 @@
 <script lang="ts">
   import { maxHomeSessionCount, toolIds } from './api';
   import type { Snippet } from 'svelte';
-  import type { Appearance, Backdrop, Cadence, CollectionStatus, Language, Preferences, SettingsSection, StatisticsRange, ToolId } from './api';
+  import type { Appearance, Backdrop, Cadence, CollectionStatus, Language, Preferences, SettingsSection, StatisticsRange, SyncState, ToolId } from './api';
   import { compact, icons, local, number, statisticsRangeLabels, time, toolInfo } from './display';
   import AboutPanel from './AboutPanel.svelte';
   import ProxyPanel from './ProxyPanel.svelte';
+  import SyncPanel from './SyncPanel.svelte';
 
   interface Props
   {
@@ -13,6 +14,9 @@
     preferences: Preferences;
     section: SettingsSection | null;
     collection: CollectionStatus | null;
+    syncState: SyncState | null;
+    applySyncState: (state: SyncState) => void;
+    now: number;
     busy: { settings: boolean; collection: boolean };
     errors: { settings: boolean; appearance: boolean; collection: boolean };
     selectSection: (section: SettingsSection | null) => void;
@@ -21,13 +25,14 @@
     refreshCollection: () => void;
   }
 
-  let { appearance = $bindable(), backdrop, preferences, section, collection, busy, errors,
+  let { appearance = $bindable(), backdrop, preferences, section, collection, busy, errors, syncState, applySyncState, now,
     selectSection, saveAppearance, setPreferences, refreshCollection }: Props = $props();
 
   const sections: { id: SettingsSection; name: string; icon: string }[] = $derived([
     { id: 'appearance', name: local('Appearance', '外观'), icon: icons.appearance },
     { id: 'collection', name: local('Collection', '采集'), icon: icons.collection },
     { id: 'quotas', name: local('AI Tool Limits', 'AI 工具额度'), icon: icons.limits },
+    { id: 'sync', name: local('Multi-device sync', '多设备同步'), icon: icons.sync },
     { id: 'network', name: local('Network proxy', '网络代理'), icon: icons.network },
     { id: 'about', name: local('About Lite', '关于 Lite'), icon: icons.about }
   ]);
@@ -70,6 +75,8 @@
     if (id === 'appearance') return sizes[appearance.fontScale] + ' · ' + appearance.opacity + '%';
     if (id === 'collection') return local(`${tracked} tools · live`, `${tracked} 个工具 · 实时`);
     if (id === 'quotas') return local(`${enabledQuotas} enabled · ${quotaMinutes} min`, `启用 ${enabledQuotas} · ${quotaMinutes} 分钟`);
+    if (id === 'sync') return syncState?.profiles.find(profile => profile.id === syncState?.active)?.name
+      ?? local('Only this device', '仅限本机');
     return '';
   }
 
@@ -307,6 +314,8 @@
               </select>
               <p class="settings-note">{local('Applies to the Home and Limits views. In the tray, quotas follow the idle check interval.', '用于主页和额度页的刷新。托盘空闲时，额度按托盘检查间隔查询。')}</p>
             </div>
+          {:else if open && tab.id === 'sync'}
+            <SyncPanel {syncState} apply={applySyncState} {now} />
           {:else if open && tab.id === 'network'}
             <ProxyPanel />
           {:else if open && tab.id === 'about'}

@@ -78,6 +78,8 @@ struct ToolQuota
     plan: Option<String>,
     #[serde(skip)]
     account: Option<String>,
+    #[serde(skip)]
+    sync_account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'static str>,
     observed_at: i64,
@@ -422,6 +424,25 @@ impl QuotaCache
 
 impl Quotas
 {
+    pub(crate) fn shared_readings(&self) -> Vec<crate::sync::data::SharedQuota>
+    {
+        use crate::sync::data::{label, SharedBalance, SharedBank, SharedQuota, SharedWindow};
+        self.tools.iter().map(|row| SharedQuota {
+            tool: row.tool.into(), account: row.sync_account.clone(), observed_at: row.observed_at,
+            plan: row.plan.as_deref().map(|name| label(name, 160)).filter(|name| !name.is_empty()),
+            windows: row.windows.iter().take(128).map(|window| SharedWindow {
+                group: label(&window.group, 160),
+                minutes: window.minutes, remaining: window.remaining, resets_at: window.resets_at,
+            }).collect(),
+            balances: row.balances.iter().take(32).map(|balance| SharedBalance {
+                currency: balance.currency.into(), amount: balance.amount,
+            }).collect(),
+            banked_reset: row.banked_reset.as_ref().map(|bank| SharedBank {
+                available_count: bank.available_count, expirations: bank.expirations.iter().take(512).copied().collect(),
+            }),
+        }).collect()
+    }
+
     fn observation_times(&self) -> [Option<i64>; 3]
     {
         ToolSelection::IDS.map(|tool| self.tools.iter()
@@ -588,6 +609,7 @@ fn parse_codex(value: &Value) -> Option<ToolQuota>
     windows.sort_by_key(|window| window.minutes);
     (!windows.is_empty()).then_some(ToolQuota {
         tool: "codex", plan: codex_plan(&limits["plan_type"]), account: account_tag(limits["account_id"].as_str()),
+        sync_account: sync_account("codex", limits["account_id"].as_str()),
         source: None, observed_at, windows, balances: vec![], banked_reset: None,
     })
 }
@@ -622,6 +644,7 @@ fn parse_online_codex(value: &Value, observed_at: i64) -> Option<ToolQuota>
     windows.sort_by_key(|window| window.minutes);
     (!windows.is_empty()).then_some(ToolQuota {
         tool: "codex", plan: codex_plan(&value["plan_type"]), account: account_tag(value["account_id"].as_str()),
+        sync_account: sync_account("codex", value["account_id"].as_str()),
         source: Some("online"), observed_at, windows, balances: vec![], banked_reset: None,
     })
 }
@@ -630,7 +653,8 @@ fn add_banked_reset(codex: Option<ToolQuota>, banked_reset: Option<BankedReset>,
 {
     let Some(banked_reset) = banked_reset else { return codex };
     let mut quota = codex.unwrap_or_else(|| ToolQuota {
-        tool: "codex", plan: None, account: None, source: None, observed_at: now, windows: vec![], balances: vec![], banked_reset: None,
+        tool: "codex", plan: None, account: None, sync_account: None, source: None,
+        observed_at: now, windows: vec![], balances: vec![], banked_reset: None,
     });
     quota.banked_reset = Some(banked_reset);
     Some(quota)
@@ -704,6 +728,12 @@ fn account_tag(id: Option<&str>) -> Option<String>
     Some(format!("{:016x}", hasher.finish()))
 }
 
+fn sync_account(tool: &str, id: Option<&str>) -> Option<String>
+{
+    let id = id.map(str::trim).filter(|id| !id.is_empty())?;
+    Some(crate::sync::data::digest(&format!("token-monitor-lite\0{tool}\0{id}")))
+}
+
 fn antigravity_quota(summary: &Value, configs: &Value, observed_at: i64) -> Option<ToolQuota>
 {
     let summary = [&summary["response"], &summary["summary"], summary].into_iter()
@@ -767,7 +797,8 @@ fn antigravity_quota(summary: &Value, configs: &Value, observed_at: i64) -> Opti
         (rank, window.minutes)
     });
     (!windows.is_empty()).then_some(ToolQuota {
-        tool: "antigravity", plan: None, account: None, source: None, observed_at, windows, balances: vec![], banked_reset: None,
+        tool: "antigravity", plan: None, account: None, sync_account: None, source: None,
+        observed_at, windows, balances: vec![], banked_reset: None,
     })
 }
 
@@ -779,7 +810,8 @@ fn deepseek_quota(data: &Value, observed_at: i64) -> Option<ToolQuota>
         amount.is_finite().then_some(Balance { currency, amount })
     }).collect();
     (!balances.is_empty()).then_some(ToolQuota {
-        tool: "dsh", plan: None, account: None, source: None, observed_at, windows: vec![], balances, banked_reset: None,
+        tool: "dsh", plan: None, account: None, sync_account: None, source: None,
+        observed_at, windows: vec![], balances, banked_reset: None,
     })
 }
 

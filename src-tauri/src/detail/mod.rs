@@ -417,6 +417,7 @@ mod tests
             tool: tool.into(), id: id.into(), title: String::new(), models: Vec::new(), last_used_at: None,
             usage: Default::default(), metrics: Default::default(), model_usage: Vec::new(), native_id: None,
             reasoning_effort: None, latest_model: None, archived: false, activity: None, context: None, sources: Vec::new(),
+            device_id: None, device_name: None,
         }
     }
 

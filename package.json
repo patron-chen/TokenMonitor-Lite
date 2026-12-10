@@ -11,7 +11,9 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "ensure:tokscale": "node scripts/tokscale.cjs",
-    "dist:win": "node scripts/package.cjs"
+    "dist:win": "node scripts/package.cjs",
+    "hub": "node server/index.mjs",
+    "test:hub": "node --test server/hub.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.0",
