@@ -65,12 +65,12 @@ export function forecastLabel(window: QuotaWindow, tracked: boolean, now: number
   if (!tracked) return local('Usage tracking off', '未启用用量采集');
   if (!window.resetsAt || window.resetsAt <= now) return local('Awaiting update', '等待额度更新');
   const value = window.forecast;
-  if (!value || value.remainingTokens == null)
+  if (!value || value.totalTokens == null)
   {
     return window.forecastResetAt != null ? local('Collecting new samples', '重新采样中') : local('Collecting samples', '样本不足');
   }
-  const amount = forecastAmount(value.remainingTokens, value.remainingUsd);
-  return local(`Est. ${amount} left`, `预计剩余 ${amount}`);
+  const amount = forecastAmount(value.totalTokens, value.totalUsd);
+  return local(`Est. total ${amount}`, `预计整窗 ${amount}`);
 }
 
 export function quotaMoney(amount: number, currency: QuotaBalance['currency'])

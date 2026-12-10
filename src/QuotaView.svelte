@@ -387,9 +387,9 @@
           {forecast.usedUsd == null ? local('Price unavailable', '暂无估价') : apiDollars(forecast.usedUsd)}
           {forecast.missingPrice && forecast.usedUsd != null ? local(' priced subtotal', ' 已计价小计') : ''}</div>
       {/if}
-      {#if forecast.totalTokens != null}
-        {@const total = forecastAmount(forecast.totalTokens, forecast.totalUsd)}
-        <small>{local(`Full window estimate ${total}`, `预计整窗 ${total}`)}</small>
+      {#if forecast.remainingTokens != null}
+        {@const remaining = forecastAmount(forecast.remainingTokens, forecast.remainingUsd)}
+        <small>{local(`Est. ${remaining} left`, `预计剩余 ${remaining}`)}</small>
       {/if}
       <small>{local('API-equivalent USD', 'API 等值美元')} ·
         {forecast.basis === 'history' ? local('Recent history', '近期历史参考') :
