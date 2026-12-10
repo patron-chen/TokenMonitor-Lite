@@ -90,7 +90,7 @@ Codex 常规额度、Banked Reset 和 DeepSeek 的外网请求各自等待最多
 
 Hub 同步工具和模型用量、估算费用、活动趋势、近期会话统计与额度读数。逐轮记录、额度历史和预测留在本机。会话标题默认关闭，需 VPS 和发送设备同时授权。离线时仍采集本机用量，恢复连接后上传最新快照。
 
-[Linux VPS 部署与运维](server/README.md)
+[Lite Hub 打包、部署与使用](server/README.md)
 
 ## 构建
 
@@ -99,6 +99,10 @@ Hub 同步工具和模型用量、估算费用、活动趋势、近期会话统�
 ### 一键打包
 
 双击仓库根目录的 `package-win.cmd`。脚本会检查工具链、准备前端依赖、校验 Tokscale 并构建便携版。生成的 ZIP 位于 `release/`，运行结果会保留在命令窗口里。依赖已安装时，也可以从终端执行 `npm run dist:win`。
+
+### 打包 Hub 源码
+
+双击仓库根目录的 `package-hub.cmd`。脚本用 Git 将当前提交的 Hub 源码打包到 `release/token-monitor-lite-hub.tar.gz`，并在命令窗口显示结果。
 
 ### GitHub 发布
 
