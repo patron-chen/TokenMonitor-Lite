@@ -126,7 +126,7 @@ fn run(receiver: Receiver<Signal>, cache: &QuotaCache, store: &PreferencesStore,
     while !cache.stopping.load(Ordering::Relaxed)
     {
         let settings = store.get();
-        schedule.update(settings, None);
+        schedule.update(settings.clone(), None);
         let now = Instant::now();
         let interval = Duration::from_secs(u64::from(settings.quotas.refresh_minutes) * 60);
         let tools = schedule.take(now, interval);
@@ -199,7 +199,7 @@ mod tests
         settings.collection.tools = ToolSelection { codex: false, antigravity: false, dsh: false };
         settings.quotas.tools = ToolSelection { dsh: true, ..settings.collection.tools };
         settings.quotas.refresh_minutes = 30;
-        store.save(settings).unwrap();
+        store.save(settings.clone()).unwrap();
         let cache = QuotaCache::default();
         let (sender, receiver) = mpsc::channel();
         let usage = UsageSignal(sender.clone());
@@ -224,10 +224,10 @@ mod tests
         let mut settings = Preferences::default();
         let start = Instant::now();
         let interval = Duration::from_secs(120);
-        schedule.update(settings, None);
+        schedule.update(settings.clone(), None);
         assert!(schedule.take(start, interval).antigravity);
-        schedule.update(settings, Some([25, 0]));
-        schedule.update(settings, Some([80, 0]));
+        schedule.update(settings.clone(), Some([25, 0]));
+        schedule.update(settings.clone(), Some([80, 0]));
         assert!(!schedule.take(start + Duration::from_secs(5), interval).any());
         assert_eq!(schedule.due(start, interval, 0), Some(start + interval));
         assert_eq!(schedule.deadline(false, start, interval), None);

@@ -259,7 +259,7 @@ fn set_preferences(
     preferences: Preferences, period: Period,
 ) -> Result<(), String>
 {
-    let previous = store.save(preferences)?;
+    let previous = store.save(preferences.clone())?;
     if previous.quotas.tools != preferences.quotas.tools
         || previous.quotas.refresh_minutes != preferences.quotas.refresh_minutes
         || previous.collection.tools != preferences.collection.tools

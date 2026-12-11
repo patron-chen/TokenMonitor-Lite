@@ -373,7 +373,7 @@ impl Sync
         });
         rows.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at).then(a.tool.cmp(&b.tool)).then(a.id.cmp(&b.id)));
         let total = rows.len() as u64;
-        let limit = if preview { u32::from(self.preferences.get().home_session_count) } else { PAGE_SIZE };
+        let limit = if preview { u32::from(self.preferences.get().home_session_preview_limit()) } else { PAGE_SIZE };
         let mut rows = rows.into_iter().skip(page as usize * PAGE_SIZE as usize).take(limit as usize).collect::<Vec<_>>();
         for row in rows.iter_mut().filter(|row| row.device_id.is_none())
         {

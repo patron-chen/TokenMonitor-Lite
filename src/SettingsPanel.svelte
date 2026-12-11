@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { maxHomeSessionCount, toolIds } from './api';
+  import { toolIds } from './api';
   import type { Snippet } from 'svelte';
   import type { Appearance, Backdrop, Cadence, CollectionStatus, Language, Preferences, SettingsSection, StatisticsRange, SyncState, ToolId } from './api';
   import { compact, icons, local, number, statisticsRangeLabels, time, toolInfo } from './display';
+  import { availableHomeModules, visibleHomeModules } from './home-preferences';
   import AboutPanel from './AboutPanel.svelte';
+  import HomeSettingsPanel from './HomeSettingsPanel.svelte';
   import ProxyPanel from './ProxyPanel.svelte';
   import SyncPanel from './SyncPanel.svelte';
 
@@ -30,6 +32,7 @@
 
   const sections: { id: SettingsSection; name: string; icon: string }[] = $derived([
     { id: 'appearance', name: local('Appearance', '外观'), icon: icons.appearance },
+    { id: 'home', name: local('Home', '主页'), icon: icons.home },
     { id: 'collection', name: local('Collection', '采集'), icon: icons.collection },
     { id: 'quotas', name: local('AI Tool Limits', 'AI 工具额度'), icon: icons.limits },
     { id: 'sync', name: local('Multi-device sync', '多设备同步'), icon: icons.sync },
@@ -63,16 +66,17 @@
     }
   });
   let expandedTool = $state<ToolId | null>(null);
-  let homeSessionDraft = $state<number | null>(null);
-  let homeSessionCount = $derived(homeSessionDraft ?? preferences.homeSessionCount);
   let tracked = $derived(toolIds.filter(tool => preferences.collection.tools[tool]).length);
   let enabledQuotas = $derived(toolIds.filter(tool => preferences.quotas.tools[tool]).length);
   let collecting = $derived(!!collection?.scanning);
   let quotaMinutes = $derived(preferences.quotas.refreshMinutes);
+  let homeAvailableCount = $derived(availableHomeModules(preferences.home.order, !!syncState?.active).length);
+  let homeVisibleCount = $derived(visibleHomeModules(preferences.home, !!syncState?.active).length);
 
   function summary(id: SettingsSection)
   {
     if (id === 'appearance') return sizes[appearance.fontScale] + ' · ' + appearance.opacity + '%';
+    if (id === 'home') return local(`${homeVisibleCount} / ${homeAvailableCount} shown`, `显示 ${homeVisibleCount} / ${homeAvailableCount}`);
     if (id === 'collection') return local(`${tracked} tools · live`, `${tracked} 个工具 · 实时`);
     if (id === 'quotas') return local(`${enabledQuotas} enabled · ${quotaMinutes} min`, `启用 ${enabledQuotas} · ${quotaMinutes} 分钟`);
     if (id === 'sync') return syncState?.profiles.find(profile => profile.id === syncState?.active)?.name
@@ -181,27 +185,13 @@
                 {#each [100, 110, 120] as size (size)}<option value={size}>{sizes[size]}</option>{/each}
               </select>
             </div>
-            <div class="settings-item">
-              <label for="home-session-count">{local('Home sessions', '首页会话条数')}</label>
-              <b>{homeSessionCount === 0 ? local('Hidden', '隐藏') : local(`${homeSessionCount}`, `${homeSessionCount} 条`)}</b>
-              <input class="settings-range" id="home-session-count" type="range" min="0" max={maxHomeSessionCount} step="1"
-                value={homeSessionCount} disabled={busy.settings} aria-describedby="home-session-count-note"
-                aria-valuetext={homeSessionCount === 0 ? local('Hidden', '隐藏') : local(`${homeSessionCount} sessions`, `${homeSessionCount} 条`)}
-                oninput={event => { homeSessionDraft = Number(event.currentTarget.value); }}
-                onchange={event => {
-                  const next = Number(event.currentTarget.value);
-                  homeSessionDraft = null;
-                  setPreferences({ ...preferences, homeSessionCount: next });
-                }} />
-              <p id="home-session-count-note" class="settings-note">
-                {local('Number of recent sessions shown on Home. Set to 0 to hide the section.', '首页展示的最近会话条数，设为 0 可隐藏会话栏。')}
-              </p>
-            </div>
             <div class="settings-item settings-fact">
               <span>{local('Window backdrop', '窗口材质')}</span>
               <span>{backdrop === 'none' ? local('Translucent', '半透明') : local('Frosted glass', '毛玻璃')}</span>
             </div>
             {#if errors.appearance}<p class="settings-note error" role="status">{local('Could not save appearance.', '无法保存外观设置。')}</p>{/if}
+          {:else if open && tab.id === 'home'}
+            <HomeSettingsPanel {preferences} syncActive={!!syncState?.active} saving={busy.settings} {setPreferences} />
           {:else if open && tab.id === 'collection'}
             <div class="settings-item">
               <label for="statistics-range">{local('Statistics range', '统计范围')}</label>

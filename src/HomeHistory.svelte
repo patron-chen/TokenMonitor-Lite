@@ -3,7 +3,12 @@
   import { compact, icons, local, number } from './display';
   import { locale } from './language.svelte';
 
-  let { data, failed }: { data: Activity | null; failed: boolean } = $props();
+  let { data, failed, showHeatmap = true, showTrend = true }: {
+    data: Activity | null;
+    failed: boolean;
+    showHeatmap?: boolean;
+    showTrend?: boolean;
+  } = $props();
   const weeks = 33;
   const oneDay = 86_400_000;
   const weekColumns = 'repeat(' + weeks + ', minmax(0, 1fr))';
@@ -50,7 +55,8 @@
   });
 </script>
 
-<section class="home-section">
+{#if showHeatmap}
+<section class="home-section home-activity-heatmap">
   <header class="section-heading">
     <h2>{local('Activity', '活动')}</h2>
     <span class="section-meta">
@@ -76,21 +82,32 @@
       local('Reading activity…', '正在读取活动记录…')}</p>
   {/if}
 </section>
+{/if}
 
-{#if history}
-  <section class="home-section trend-section">
-    <header class="section-heading">
-      <h2>{local('Trend', '趋势')}</h2>
-      <span class="section-meta">{local('Peak ', '峰值 ')}{compact(history.trendPeak)}</span>
-    </header>
-    <svg class="trend-chart" viewBox="0 0 360 57" preserveAspectRatio="none" role="img"
-      aria-label={local(`Daily token trend, peak ${number(history.trendPeak)}`, `每日 Token 趋势，峰值 ${number(history.trendPeak)}`)}>
-      <path d={line} fill="none" stroke="currentColor" stroke-width="2.4" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-    </svg>
-    <div class="trend-dates" aria-hidden="true">
-      <span>{day.format(history.trend[0].at)}</span>
-      <span>{day.format(history.trend[Math.floor(history.trend.length / 2)].at)}</span>
-      <span>{day.format(history.trend[history.trend.length - 1].at)}</span>
-    </div>
-  </section>
+{#if showTrend}
+  {#if history}
+    <section class="home-section trend-section">
+      <header class="section-heading">
+        <h2>{local('Trend', '趋势')}</h2>
+        <span class="section-meta">{local('Peak ', '峰值 ')}{compact(history.trendPeak)}</span>
+      </header>
+      <svg class="trend-chart" viewBox="0 0 360 57" preserveAspectRatio="none" role="img"
+        aria-label={local(`Daily token trend, peak ${number(history.trendPeak)}`, `每日 Token 趋势，峰值 ${number(history.trendPeak)}`)}>
+        <path d={line} fill="none" stroke="currentColor" stroke-width="2.4" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+      </svg>
+      <div class="trend-dates" aria-hidden="true">
+        <span>{day.format(history.trend[0].at)}</span>
+        <span>{day.format(history.trend[Math.floor(history.trend.length / 2)].at)}</span>
+        <span>{day.format(history.trend[history.trend.length - 1].at)}</span>
+      </div>
+    </section>
+  {:else if !showHeatmap}
+    <section class="home-section trend-section">
+      <header class="section-heading">
+        <h2>{local('Trend', '趋势')}</h2>
+      </header>
+      <p class="notice">{failed ? local('Could not read activity history.', '无法读取活动记录。') :
+        local('Reading activity…', '正在读取活动记录…')}</p>
+    </section>
+  {/if}
 {/if}

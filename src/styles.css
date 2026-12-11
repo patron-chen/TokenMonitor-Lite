@@ -193,7 +193,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .splits dd { flex: none; margin: 0; text-align: end; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .home-section { border-bottom: 1px solid var(--line); margin: 0 0 7px; padding: 2px 0 8px; }
 .home-section:last-child { border-bottom: 0; margin-bottom: 0; }
-.trend-section { margin-top: -4px; }
+.home-activity-heatmap + .trend-section { margin-top: -4px; }
 .home-section > .usage-row.preview, .home-section > .usage-row:last-child { border-bottom: 0; }
 .usage-row.preview .usage-trigger { padding: 4px 0; }
 .usage-row.preview .usage-trigger:hover { background: #ffffff0c; }
@@ -763,6 +763,92 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .device-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; padding: 4px 0; font-size: .625rem; }
 .device-select { margin: 4px 0 8px; }
 .shared-quota { padding-block: 4px; }
+.home-device { grid-template-columns: minmax(0, 1fr) minmax(44px, auto); }
+.home-device.offline { opacity: .68; }
+.home-device-badge
+{
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid #8dcefb40;
+  border-radius: 4px;
+  color: var(--accent);
+  font: .5625rem/1.3 var(--mono);
+}
+.home-empty
+{
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding: 28px 14px;
+  text-align: center;
+  color: var(--muted);
+}
+.home-empty-title { color: var(--text); font-size: .75rem; font-weight: 600; }
+.home-empty-body { max-width: 24ch; font-size: .625rem; line-height: 1.45; }
+.home-settings-header
+{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px 4px;
+}
+.home-sub-header { padding: 0 0 6px; align-items: flex-start; }
+.home-header-actions { display: flex; flex: none; gap: 4px; }
+.home-icon-btn
+{
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #ffffff09;
+  color: var(--muted);
+  font-size: .6875rem;
+  line-height: 1;
+}
+.home-icon-btn:hover:not(:disabled) { border-color: #ffffff30; background: #ffffff18; color: var(--text); }
+.home-icon-btn:disabled { opacity: .34; cursor: default; }
+.home-icon-btn svg
+{
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.home-sub-toggle .chevron { margin-top: -2px; }
+.home-sub-toggle[aria-expanded="true"] .chevron { margin-top: 2px; transform: rotate(225deg); }
+.home-visibility-btn.is-hidden { color: var(--muted); border-color: transparent; background: transparent; }
+.home-pref-list { display: grid; gap: 4px; padding: 4px 9px 9px; }
+.home-limit-list { display: grid; gap: 4px; }
+.home-pref-row
+{
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 3px 4px 3px 6px;
+  border-radius: 6px;
+}
+.home-pref-row:hover { background: #ffffff0b; }
+.home-pref-row.is-hidden .home-pref-name { opacity: .52; }
+.home-pref-row.is-disabled .home-pref-name { opacity: .45; }
+.home-pref-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: .6875rem; font-weight: 500; }
+.home-pref-name .icon { width: 11px; height: 11px; color: var(--muted); }
+.home-pref-actions { display: flex; flex: none; gap: 3px; }
+.settings-tool-tag.disabled { border-color: var(--line); color: var(--muted); }
+.home-pref-sub { margin: 3px 2px 4px; padding: 7px 9px; border-radius: 6px; background: #ffffff0c; }
+.home-count-field { display: grid; gap: 5px; font-size: .6875rem; }
+.home-count-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.home-count-head b { color: var(--muted); font: .625rem/1.2 var(--mono); }
+.home-activity-options { display: grid; gap: 6px; }
+.home-activity-options .settings-sub-toggle { margin-top: 0; padding-top: 0; border-top: 0; }
+.home-activity-options .settings-sub-toggle + .settings-sub-toggle { padding-top: 6px; border-top: 1px solid #e6f1ff15; }
 @keyframes scan { to { transform: rotate(360deg); } }
 @media (max-width: 355px)
 {

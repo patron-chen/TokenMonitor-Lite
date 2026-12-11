@@ -14,13 +14,59 @@ export type Cadence = 'live' | '5m' | '15m' | '30m';
 export type QuotaRefresh = 'ifStale' | 'panel' | 'manual';
 export type UiLanguage = 'en' | 'zh-CN';
 export type Language = 'system' | UiLanguage;
-export type SettingsSection = 'appearance' | 'collection' | 'quotas' | 'sync' | 'network' | 'about';
+export const homeModuleIds = ['limits', 'tools', 'models', 'activity', 'sessions', 'devices'] as const;
+export type HomeModuleId = typeof homeModuleIds[number];
+export type SettingsSection = 'appearance' | 'home' | 'collection' | 'quotas' | 'sync' | 'network' | 'about';
+
+export const minHomeItemCount = 1;
+export const maxHomeItemCount = 20;
+export const defaultHomeOrder: HomeModuleId[] = ['limits', 'tools', 'models', 'activity', 'sessions', 'devices'];
+export const defaultHomeHidden: HomeModuleId[] = ['tools', 'devices'];
+
+export interface HomeModuleCounts
+{
+  tools: number;
+  models: number;
+  sessions: number;
+  devices: number;
+}
+
+export interface HomeLimitsSettings
+{
+  order: ToolId[];
+  hidden: ToolId[];
+}
+
+export interface HomeActivitySettings
+{
+  heatmap: boolean;
+  trend: boolean;
+}
+
+export interface HomeSettings
+{
+  order: HomeModuleId[];
+  hidden: HomeModuleId[];
+  counts: HomeModuleCounts;
+  limits: HomeLimitsSettings;
+  activity: HomeActivitySettings;
+}
+
+export const defaultHomeCounts: HomeModuleCounts = { tools: 5, models: 4, sessions: 5, devices: 4 };
+
+export const defaultHomeSettings: HomeSettings = {
+  order: [...defaultHomeOrder],
+  hidden: [...defaultHomeHidden],
+  counts: { ...defaultHomeCounts },
+  limits: { order: [...toolIds], hidden: [] },
+  activity: { heatmap: true, trend: true }
+};
 
 export interface Preferences
 {
   language: Language;
   statisticsRange: StatisticsRange;
-  homeSessionCount: number;
+  home: HomeSettings;
   collection: { cadence: Cadence; tools: ToolSelection };
   quotas: { refreshMinutes: number; tools: ToolSelection; codexResetForecast: boolean };
   autoUpdate: boolean;
@@ -59,12 +105,16 @@ export interface CollectionStatus
   sources: { tool: ToolId; tokens: number | null; roots: { path: string; exists: boolean }[] }[];
 }
 
-export const maxHomeSessionCount = 20;
-
 export const defaultPreferences: Preferences = {
   language: 'system',
   statisticsRange: 'last30',
-  homeSessionCount: 5,
+  home: {
+    order: [...defaultHomeOrder],
+    hidden: [...defaultHomeHidden],
+    counts: { ...defaultHomeCounts },
+    limits: { order: [...toolIds], hidden: [] },
+    activity: { heatmap: true, trend: true }
+  },
   collection: { cadence: 'live', tools: { codex: true, antigravity: true, dsh: true } },
   quotas: { refreshMinutes: 2, tools: { codex: true, antigravity: true, dsh: true }, codexResetForecast: false },
   autoUpdate: true

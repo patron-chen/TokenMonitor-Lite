@@ -7,6 +7,7 @@
   import { cacheHitLabel, callLabel, compact, cost, effortTitle, icons, local, modelIcon, number, requestPerformanceParts,
     sessionActivityParts, sessionKey, sessionModelLabel, sessionTitle, shortSessionTime, splits,
     statisticsRangeTabLabels, time, toolInfo, viewLabel, views } from './display';
+  import { filterAndOrderHomeQuotas, mergeHomeSettings, orderedHomeDevices, visibleHomeModules } from './home-preferences';
   import { isChinese, setLanguage } from './language.svelte';
   import BreakdownRows from './BreakdownRows.svelte';
   import HomeHistory from './HomeHistory.svelte';
@@ -95,7 +96,14 @@
   let count = $derived(summary?.updatedAt ? (sessionMode ? compact : number)(summary.usage.tokens) : '—');
   let antigravityWithoutUsage = $derived(summary?.updatedAt && summary.antigravityLocal &&
     !summary.tools.some(row => row.key === 'antigravity'));
-  let quotaVisible = $derived(!settingsOpen && !route.selection && (route.view === 'home' || route.view === 'limits'));
+  let homeModules = $derived(visibleHomeModules(preferences.home, !!syncState?.active));
+  let homeLimitsVisible = $derived(homeModules.includes('limits'));
+  let homeActivityVisible = $derived(homeModules.includes('activity'));
+  let homeSessionsVisible = $derived(homeModules.includes('sessions'));
+  let homeNeedsLocalQuotas = $derived(homeLimitsVisible
+    && toolIds.some(tool => preferences.quotas.tools[tool] && !preferences.home.limits.hidden.includes(tool)));
+  let quotaVisible = $derived(!settingsOpen && !route.selection
+    && (route.view === 'limits' || (route.view === 'home' && homeNeedsLocalQuotas)));
   let visibleViews = $derived(syncState?.active ? views : views.filter(view => view !== 'devices'));
   let remoteQuotas = $derived(syncState?.active && syncScope !== 'local' ? syncView?.remoteQuotas ?? [] : []);
   let shownActivity = $derived(syncState?.active && syncScope !== 'local'
@@ -105,6 +113,18 @@
       && (!syncState?.active || syncScope === 'local'
         || (syncScope === 'all' && (!syncView || syncView.localTools.includes(provider.tool)))))
   });
+  let homeQuotas = $derived(filterAndOrderHomeQuotas(shownQuotas, preferences.home.limits));
+  let homeDevices = $derived(orderedHomeDevices(syncView?.devices ?? [], preferences.home.counts.devices));
+  let homeHasUsageModule = $derived(homeModules.some(mod => mod === 'tools' || mod === 'models' || mod === 'sessions' || mod === 'devices'));
+  let homeHasRenderedSection = $derived(homeModules.some(mod => {
+    if (mod === 'limits') return true;
+    if (mod === 'activity') return !!(shownActivity || summary?.updatedAt);
+    if (mod === 'tools') return !!(summary?.updatedAt && summary.tools.length);
+    if (mod === 'models') return !!(summary?.updatedAt && summary.models.length);
+    if (mod === 'sessions') return !!(summary?.updatedAt && sessions.rows.length);
+    if (mod === 'devices') return !!(syncState?.active && homeDevices.length);
+    return false;
+  }));
   let codexResetForecastVisible = $derived(
     !settingsOpen && !route.selection && route.view === 'limits'
     && preferences.quotas.tools.codex && preferences.quotas.codexResetForecast
@@ -196,7 +216,7 @@
     backend.updated(period => {
       if (ready && period === 'today' && settingsOpen && settingsSection === 'collection') void loadCollection();
       if (ready && period === route.period) void refreshScreen(true);
-      if (ready && period === 'today' && route.view === 'home' && activity && activity.today !== localDay()) void loadActivity();
+      if (ready && period === 'today' && route.view === 'home' && homeActivityVisible && activity && activity.today !== localDay()) void loadActivity();
     }).then(unlisten => {
       if (disposed) unlisten();
       else unsubscribe = unlisten;
@@ -227,6 +247,7 @@
       preferences = {
         ...defaultPreferences,
         ...previous.preferences,
+        home: mergeHomeSettings(previous.preferences?.home),
         collection: { ...defaultPreferences.collection, ...previous.preferences?.collection },
         quotas: { ...defaultPreferences.quotas, ...previous.preferences?.quotas }
       };
@@ -261,7 +282,7 @@
   function loadViewExtras()
   {
     if (route.selection) return;
-    if (route.view === 'home') void loadActivity();
+    if (route.view === 'home' && homeActivityVisible) void loadActivity();
     if (quotaVisible) void loadQuotas();
   }
 
@@ -479,6 +500,12 @@
     }
   }
 
+  async function openHomeSettings()
+  {
+    settingsSection = 'home';
+    if (!settingsOpen) await toggleSettings();
+  }
+
   async function savePreferences(next: Preferences)
   {
     if (settingsSaving) return;
@@ -498,15 +525,20 @@
         void refreshScreen();
         if (!settingsOpen) loadViewExtras();
       }
-      else if (next.homeSessionCount !== previous.homeSessionCount && route.view === 'home' && !route.selection)
+      else if (route.view === 'home' && !route.selection)
       {
-        if (next.homeSessionCount <= 0)
+        const prevLimit = previous.home.hidden.includes('sessions') ? 0 : previous.home.counts.sessions;
+        const nextLimit = next.home.hidden.includes('sessions') ? 0 : next.home.counts.sessions;
+        if (nextLimit !== prevLimit)
         {
-          // Invalidate any in-flight preview request before hiding the section.
-          listRequest++;
-          sessions = emptySessions;
+          if (nextLimit <= 0)
+          {
+            // Invalidate any in-flight preview request before hiding the section.
+            listRequest++;
+            sessions = emptySessions;
+          }
+          else void loadSessions();
         }
-        else void loadSessions();
       }
       if (settingsOpen && settingsSection === 'collection') void loadCollection();
       if (quotaVisible && toolIds.some(tool => next.quotas.tools[tool] !== previous.quotas.tools[tool]))
@@ -604,7 +636,7 @@
   {
     const request = ++listRequest;
     const home = route.view === 'home';
-    if (home && preferences.homeSessionCount <= 0)
+    if (home && !homeSessionsVisible)
     {
       sessions = emptySessions;
       return;
@@ -945,7 +977,7 @@
     {
       if (syncState?.active) await backend.syncNow();
       await backend.refresh(route.period);
-      if (!route.selection && route.view === 'home') void loadActivity(true);
+      if (!route.selection && route.view === 'home' && homeActivityVisible) void loadActivity(true);
       await refreshScreen(true);
     }
     catch
@@ -1079,10 +1111,6 @@
   {/if}
 
   <div class="viewport" bind:this={viewport} onscroll={captureScroll}>
-    {#if !route.selection && route.view === 'home'}
-      <QuotaSection data={shownQuotas} remote={remoteQuotas} loading={!!quotaLoading} {now}
-        openLimits={tool => chooseView('limits', true, tool ?? null)} />
-    {/if}
     {#if route.selection}
       {#if loadingDetail && !detail}<p class="notice">{local('Reading transcript…', '正在读取转录…')}</p>{/if}
       {#if detailError}<p class="notice" role="status">{local(...detailError)}</p>{/if}
@@ -1158,6 +1186,109 @@
           </article>
         {/each}
       {/if}
+    {:else if route.view === 'home'}
+      {#if homeModules.length === 0}
+        <div class="home-empty">
+          <div class="home-empty-title">{local('No Home modules shown', '主页未显示任何模块')}</div>
+          <div class="home-empty-body">{local('Choose which modules appear on Home in settings.', '可在设置中选择主页要显示的模块。')}</div>
+          <button class="settings-action" type="button" onclick={openHomeSettings}>
+            {local('Open Home settings', '打开主页设置')}
+          </button>
+        </div>
+      {:else}
+        {#each homeModules as mod (mod)}
+          {#if mod === 'limits'}
+            <QuotaSection data={homeQuotas} remote={remoteQuotas} loading={!!quotaLoading} {now}
+              openLimits={tool => chooseView('limits', true, tool ?? null)} />
+          {:else if mod === 'tools'}
+            {#if summary?.updatedAt && summary.tools.length}
+              <section class="home-section">
+                <button class="section-link" onclick={() => chooseView('tools', true)}>{viewLabel('tools')}
+                  <span class="icon" style:--icon={'url(' + icons.tools + ')'} aria-hidden="true"></span>
+                </button>
+                <div class="home-models">
+                  {#each summary.tools.slice(0, preferences.home.counts.tools) as row (row.key)}
+                    {@const info = toolInfo(row.key)}
+                    <button class="home-model" onclick={() => chooseView('tools', true, row.key)}
+                      title={info.name + ' · ' + number(row.usage.tokens)}>
+                      <span class="row-name">
+                        {#if info.icon}<span class="icon" style:--icon={'url(' + info.icon + ')'} aria-hidden="true"></span>{/if}
+                        <span class="ellipsis">{info.name}</span>
+                      </span>
+                      <b>{compact(row.usage.tokens)}</b>
+                      <span class="model-share">{Math.round(row.usage.tokens / Math.max(1, summary.usage.tokens) * 100)}%</span>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+          {:else if mod === 'models'}
+            {#if summary?.updatedAt && summary.models.length}
+              <section class="home-section">
+                <button class="section-link" onclick={() => chooseView('models', true)}>{viewLabel('models')}
+                  <span class="icon" style:--icon={'url(' + icons.models + ')'} aria-hidden="true"></span>
+                </button>
+                <div class="home-models">
+                  {#each summary.models.slice(0, preferences.home.counts.models) as row (row.key)}
+                    {@const icon = modelIcon(row.key, summary.tools.find(tool => tool.models.some(model => model.key === row.key))?.key ?? '')}
+                    <button class="home-model" onclick={() => chooseView('models', true, row.key)} title={row.key + ' · ' + number(row.usage.tokens)}>
+                      <span class="row-name">
+                        {#if icon}<span class="icon" style:--icon={'url(' + icon + ')'} aria-hidden="true"></span>{/if}
+                        <span class="ellipsis">{row.key}</span>
+                      </span>
+                      <b>{compact(row.usage.tokens)}</b>
+                      <span class="model-share">{Math.round(row.usage.tokens / Math.max(1, summary.usage.tokens) * 100)}%</span>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+          {:else if mod === 'activity'}
+            {#if shownActivity || summary?.updatedAt}
+              <HomeHistory data={shownActivity} failed={activityError && (!syncState?.active || syncScope === 'local')}
+                showHeatmap={preferences.home.activity.heatmap} showTrend={preferences.home.activity.trend} />
+            {/if}
+          {:else if mod === 'sessions'}
+            {#if summary?.updatedAt && sessions.rows.length}
+              <section class="home-section">
+                <button class="section-link" onclick={() => chooseView('sessions', true)}>{viewLabel('sessions')}
+                  <span class="icon" style:--icon={'url(' + icons.sessions + ')'} aria-hidden="true"></span>
+                </button>
+                {#each sessions.rows.slice(0, preferences.home.counts.sessions) as row (sessionKey(row))}
+                  <SessionRow {row} maximum={maxSession} open={openSession} {now} preview />
+                {/each}
+              </section>
+            {/if}
+          {:else if mod === 'devices'}
+            {#if syncState?.active && homeDevices.length}
+              <section class="home-section">
+                <button class="section-link" onclick={() => chooseView('devices', true)}>{viewLabel('devices')}
+                  <span class="icon" style:--icon={'url(' + icons.devices + ')'} aria-hidden="true"></span>
+                </button>
+                <div class="home-models">
+                  {#each homeDevices as device (device.id)}
+                    <button class="home-model home-device" class:offline={!device.online && !device.local}
+                      onclick={() => showDevice(device)}
+                      title={device.name + (device.summary ? ' · ' + number(device.summary.usage.tokens) : '')}>
+                      <span class="row-name">
+                        <span class="sync-dot" class:online={device.online} aria-hidden="true"></span>
+                        <span class="ellipsis">{device.name}</span>
+                        {#if device.local}<span class="home-device-badge">{local('you', '本机')}</span>{/if}
+                      </span>
+                      <b>{device.summary ? compact(device.summary.usage.tokens) : '—'}</b>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+          {/if}
+        {/each}
+        {#if !summary?.updatedAt && !error && !summary?.failure && homeHasUsageModule}
+          <p class="notice" role="status">{local('Reading local usage…', '正在读取本地用量…')}</p>
+        {:else if summary?.updatedAt && !homeHasRenderedSection}
+          <p class="notice">{local('No recorded usage in this period.', '该周期暂无可读用量。')}</p>
+        {/if}
+      {/if}
     {:else if !summary?.updatedAt}
       {#if !error && !summary?.failure}<p class="notice" role="status">{local('Reading local usage…', '正在读取本地用量…')}</p>{/if}
     {:else if route.view === 'devices'}
@@ -1192,40 +1323,6 @@
         <SessionRow {row} maximum={maxSession} open={openSession} {now} />
       {/each}
       {#if !sessionCount}<p class="notice">{route.query ? local('No matching sessions.', '没有匹配的会话。') : local('No recorded sessions in this period.', '该周期暂无可读会话。')}</p>{/if}
-    {:else}
-      {#if summary.models.length}
-        <section class="home-section">
-          <button class="section-link" onclick={() => chooseView('models', true)}>{viewLabel('models')}
-            <span class="icon" style:--icon={'url(' + icons.models + ')'} aria-hidden="true"></span>
-          </button>
-          <div class="home-models">
-            {#each summary.models.slice(0, 4) as row (row.key)}
-              {@const icon = modelIcon(row.key, summary.tools.find(tool => tool.models.some(model => model.key === row.key))?.key ?? '')}
-              <button class="home-model" onclick={() => chooseView('models', true, row.key)} title={row.key + ' · ' + number(row.usage.tokens)}>
-                <span class="row-name">
-                  {#if icon}<span class="icon" style:--icon={'url(' + icon + ')'} aria-hidden="true"></span>{/if}
-                  <span class="ellipsis">{row.key}</span>
-                </span>
-                <b>{compact(row.usage.tokens)}</b>
-                <span class="model-share">{Math.round(row.usage.tokens / Math.max(1, summary.usage.tokens) * 100)}%</span>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/if}
-    {/if}
-    {#if !route.selection && route.view === 'home' && (shownActivity || summary?.updatedAt)}
-      <HomeHistory data={shownActivity} failed={activityError && (!syncState?.active || syncScope === 'local')} />
-      {#if summary?.updatedAt && preferences.homeSessionCount > 0 && sessions.rows.length}
-        <section class="home-section">
-          <button class="section-link" onclick={() => chooseView('sessions', true)}>{viewLabel('sessions')}
-            <span class="icon" style:--icon={'url(' + icons.sessions + ')'} aria-hidden="true"></span>
-          </button>
-          {#each sessions.rows.slice(0, preferences.homeSessionCount) as row (sessionKey(row))}
-            <SessionRow {row} maximum={maxSession} open={openSession} {now} preview />
-          {/each}
-        </section>
-      {/if}
     {/if}
   </div>
 
