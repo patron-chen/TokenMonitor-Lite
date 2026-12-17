@@ -3,13 +3,40 @@ use std::{collections::{HashMap, HashSet}, io, path::{Path, PathBuf}};
 use serde_json::Value;
 
 use super::{add_tool, content_prompt, number, records, records_matching, text, time, Conversation, Span, TokenCounts, Turn};
-use crate::{model::reasoning_effort, sources::Sources};
+use crate::{cache::SessionMeta, model::reasoning_effort, sources::Sources};
 
 const REQUEST_HEADER: &str = "request/header";
 
+pub(super) fn fill_parents(sources: &Sources, sessions: &mut [SessionMeta])
+{
+    let mut parents = HashMap::new();
+    for path in sources.dsh_files(None)
+    {
+        let _ = records(&path, true, |header| {
+            // Copied history alone does not imply delegation. A user fork is a separate conversation.
+            if header["type"] == "session" && (header["origin"] == "subagent" || number(&header["delegationDepth"]).is_some_and(|n| n > 0))
+            {
+                if let (Some(id), Some(parent)) = (text(&header["id"]), text(&header["parentSession"]))
+                {
+                    parents.insert(id.to_owned(), parent.to_owned());
+                }
+            }
+            false
+        });
+    }
+    for row in sessions.iter_mut().filter(|row| row.source == "dsh" && row.parent_session_id.is_none())
+    {
+        if let Some(parent) = parents.get(&row.session_id)
+        {
+            row.parent_session_id = Some(parent.clone());
+            row.title = None;
+        }
+    }
+}
+
 pub(super) fn find(sources: &Sources, id: &str) -> Option<PathBuf>
 {
-    sources.dsh_files(id).into_iter().find(|path| {
+    sources.dsh_files(Some(id)).into_iter().find(|path| {
         let mut match_directory = path.parent().and_then(Path::file_name).is_some_and(|name| name == id);
         let _ = records(path, true, |head| {
             if head["type"] == "session"
@@ -261,6 +288,61 @@ mod tests
     use chrono::{Utc, Weekday};
     use serde_json::json;
     use crate::model::Period;
+
+    #[test]
+    fn delegated_sessions_join_the_parent_without_seed_usage_or_user_forks()
+    {
+        use crate::{cache::{Cache, Report}, detail};
+        use std::fs;
+
+        let home = std::env::temp_dir().join(format!("token-monitor-lite-delegated-{}", std::process::id()));
+        let dir = home.join(".dsh/sessions/project");
+        let sources = Sources::from_home(Some(home.clone()));
+        let reply = |seq, tokens| json!({"type":"assistant/message","time":1787000000000_i64,"seq":seq,
+            "data":{"usage":{"inputTokens":tokens}}});
+        let write = |id: &str, rows: &[Value]| {
+            let log = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            fs::create_dir_all(dir.join(id)).unwrap();
+            fs::write(dir.join(id).join("session.v4.jsonl.zstd"), zstd::encode_all(log.as_bytes(), 1).unwrap()).unwrap();
+        };
+        write("main", &[json!({"type":"session","id":"main"}), reply(1, 40)]);
+        write("worker", &[json!({"type":"session","id":"worker","parentSession":"main","isSeeded":true,
+            "origin":"subagent","delegationDepth":1,"seedLength":2}), reply(1, 40), reply(2, 12)]);
+        write("fork", &[json!({"type":"session","id":"fork","parentSession":"main","origin":"fork",
+            "isSeeded":true,"seedLength":2}), reply(1, 40), reply(2, 9)]);
+        let mut report: Report = serde_json::from_value(json!({
+            "entries":[
+                {"client":"dsh","sessionId":"main","model":"a","input":40},
+                {"client":"dsh","sessionId":"worker","model":"a","input":12},
+                {"client":"dsh","sessionId":"fork","model":"a","input":9}
+            ],
+            "sessions":[{"client":"dsh","sessionId":"main"},{"client":"dsh","sessionId":"worker"},{"client":"dsh","sessionId":"fork"}]
+        })).unwrap();
+        detail::prepare_sessions(&sources, &mut report.sessions, false);
+        let db = home.join("cache.sqlite");
+        let cache = Cache::new(db.clone()).unwrap();
+        cache.replace(Period::AllTime, "all", 1, report, |_| (None, true)).unwrap();
+        let page = cache.sessions(Period::AllTime, "all", None, "", 0, 10).unwrap();
+        assert_eq!(page.total, 2);
+        let main = cache.session(Period::AllTime, "all", "dsh", "main").unwrap().unwrap();
+        assert_eq!((main.metrics.subagents, main.usage.tokens), (1, 52));
+        let span = Span::new(Period::AllTime, Utc::now(), chrono_tz::UTC, Weekday::Mon);
+        let page = detail::read(&sources, main, &span, detail::Sort::Tokens, 0);
+        assert_eq!((page.status, page.total, page.exchanges[1].tokens), ("ready", 2, 12));
+        assert_eq!(page.exchanges[1].member_id.as_deref(), Some("worker"));
+
+        let _ = fs::remove_file(db);
+        let _ = fs::remove_file(dir.join("main/session.v4.jsonl.zstd"));
+        let _ = fs::remove_file(dir.join("worker/session.v4.jsonl.zstd"));
+        let _ = fs::remove_file(dir.join("fork/session.v4.jsonl.zstd"));
+        let _ = fs::remove_dir(dir.join("main"));
+        let _ = fs::remove_dir(dir.join("worker"));
+        let _ = fs::remove_dir(dir.join("fork"));
+        let _ = fs::remove_dir(dir);
+        let _ = fs::remove_dir(home.join(".dsh/sessions"));
+        let _ = fs::remove_dir(home.join(".dsh"));
+        let _ = fs::remove_dir(home);
+    }
 
     #[test]
     fn dsh_uses_last_tagged_cut_and_keeps_real_paid_requests()

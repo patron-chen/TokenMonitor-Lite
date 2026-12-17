@@ -7,7 +7,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use super::{add_tool, summary, Conversation, Span, TokenCounts, Turn};
+use super::{add_tool, summary, Conversation, Exchange, Span, TokenCounts, Turn};
 
 const USER_INPUT: i64 = 14;
 const PLANNER_RESPONSE: i64 = 15;
@@ -19,7 +19,7 @@ struct Steps
     by_index: HashMap<i64, Step>,
     response_index: HashMap<String, i64>,
     generation_index: HashMap<i64, i64>,
-    prompts: BTreeMap<i64, (Option<i64>, String)>,
+    prompts: BTreeMap<i64, (Option<i64>, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -29,14 +29,21 @@ struct Step
     tools: Vec<String>,
 }
 
-pub(super) fn read(paths: &[PathBuf], models: &[String], span: &Span, conversation: &mut Conversation) -> io::Result<bool>
+pub(super) fn read(
+    paths: &[PathBuf], models: &[String], span: &Span, conversation: &mut Conversation,
+) -> io::Result<bool>
 {
     let mut seen = HashSet::new();
+    let mut failure = None;
     for path in paths
     {
-        read_database(path, models, span, conversation, &mut seen).map_err(io::Error::other)?;
+        conversation.begin(Exchange::default());
+        if let Err(error) = read_database(path, models, span, conversation, &mut seen)
+        {
+            failure = Some(io::Error::other(error));
+        }
     }
-    Ok(false)
+    failure.map_or(Ok(false), Err)
 }
 
 pub(super) fn latest_effort(paths: &[PathBuf]) -> Option<String>
@@ -115,7 +122,7 @@ fn read_database(
         {
             if last_prompt != Some(*id)
             {
-                conversation.prompt(prompt.clone(), *prompt_at);
+                conversation.begin(Exchange { prompt: prompt.clone(), prompt_at: *prompt_at, ..Exchange::default() });
                 last_prompt = Some(*id);
             }
         }
@@ -183,7 +190,11 @@ fn load_steps(db: &Connection, metering: bool) -> rusqlite::Result<Steps>
             if number(metadata, 3).is_some_and(|source| source != USER_EXPLICIT) { continue; }
             let user = payload.as_deref().and_then(|blob| bytes(blob, 19));
             let prompt = user.and_then(|blob| string(blob, 1).or_else(|| string(blob, 2))).and_then(prompt_summary);
-            if let Some(prompt) = prompt { steps.prompts.insert(index, (at, prompt)); }
+            // File-only interactions are explicit input boundaries even without prompt text.
+            if prompt.is_some() || number(metadata, 3) == Some(USER_EXPLICIT)
+            {
+                steps.prompts.insert(index, (at, prompt));
+            }
         }
         if kind == PLANNER_RESPONSE
         {
@@ -381,6 +392,83 @@ mod tests
     fn b(field: u64, value: &[u8]) -> Vec<u8>
     {
         [var(field * 8 + 2), var(value.len() as u64), value.to_vec()].concat()
+    }
+
+    #[test]
+    fn agent_databases_and_non_text_input_have_separate_detail_groups()
+    {
+        use crate::{cache::{Cache, Report}, sources::Sources};
+        use serde_json::json;
+
+        let home = std::env::temp_dir().join(format!("token-monitor-lite-ag-family-{}", std::process::id()));
+        let root = home.join(".gemini/antigravity");
+        let dir = root.join("conversations");
+        fs::create_dir_all(&dir).unwrap();
+        let catalog = root.join("conversation_summaries.db");
+        Connection::open(&catalog).unwrap().execute_batch("
+            CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, parent_conversation_id TEXT);
+            INSERT INTO conversation_summaries VALUES ('main', 'Main task', ''), ('worker', '', 'main'), ('agent', '', 'worker');
+        ").unwrap();
+        let timestamp = 1_795_108_009;
+        let create = |id: &str, inputs: [u64; 2]| {
+            let db = Connection::open(dir.join(format!("{id}.db"))).unwrap();
+            db.execute_batch("CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+                CREATE TABLE steps(idx INTEGER, step_type INTEGER, metadata BLOB, step_payload BLOB);").unwrap();
+            for (step, input) in [(1, inputs[0]), (3, inputs[1])]
+            {
+                let meta = b(1, &v(1, timestamp + step));
+                let data = [b(1, &b(4, &v(2, input))), v(2, step)].concat();
+                db.execute("INSERT INTO steps VALUES (?1,15,?2,NULL)", rusqlite::params![step,meta]).unwrap();
+                db.execute("INSERT INTO gen_metadata VALUES (?1,?2)", rusqlite::params![step,data]).unwrap();
+            }
+            db
+        };
+        let main = create("main", [10, 20]);
+        main.execute("INSERT INTO steps VALUES (0,14,?1,?2)", rusqlite::params![v(3,4),b(19, &b(2, b"First"))]).unwrap();
+        let event = [v(3,4), b(1, &v(1, timestamp + 2))].concat();
+        main.execute("INSERT INTO steps VALUES (2,14,?1,?2)", rusqlite::params![event,b(19, &b(7, &b(1, b"file:///plan")))]).unwrap();
+        drop(main);
+        drop(create("agent", [30, 40]));
+
+        let sources = Sources::from_home(Some(home.clone()));
+        let file = home.join("cache.sqlite");
+        let cache = Cache::new(file.clone()).unwrap();
+        let mut report: Report = serde_json::from_value(json!({
+            "entries": [
+                {"client":"antigravity-extension","model":"a","sessionId":"main","input":30,"messageCount":2},
+                {"client":"antigravity-extension","model":"a","sessionId":"agent","input":70,"messageCount":2}
+            ],
+            "sessions": [
+                {"client":"antigravity-extension","sessionId":"main"},
+                {"client":"antigravity-extension","sessionId":"agent","title":"Worker"}
+            ]
+        })).unwrap();
+        super::super::prepare_sessions(&sources, &mut report.sessions, true);
+        cache.replace(Period::AllTime, "all", 1, report, |_| (None, true)).unwrap();
+        let session = cache.session(Period::AllTime, "all", "antigravity", "main").unwrap().unwrap();
+        assert_eq!(session.title, "Main task");
+        assert_eq!(session.members[0].id, "agent");
+        assert_eq!(session.metrics.calls, Some(4));
+        let span = Span::new(Period::AllTime, Utc::now(), chrono_tz::UTC, Weekday::Mon);
+        let detail = super::super::read(&sources, session, &span, super::super::Sort::Tokens, 0);
+        assert_eq!(detail.status, "ready");
+        assert_eq!((detail.total, detail.observed_tokens), (3, 100));
+        let groups = detail.exchanges;
+        assert_eq!(groups[0].member_id.as_deref(), Some("agent"));
+        assert_eq!((groups[0].turns.len(), groups[0].tokens), (2, 70));
+        assert_eq!(groups[1].prompt_at, Some((timestamp as i64 + 2) * 1000));
+        assert!(groups[1].prompt.is_none());
+        assert_eq!(groups[2].prompt.as_deref(), Some("First"));
+        assert_eq!(groups[2].tokens, 10);
+
+        let _ = fs::remove_file(file);
+        let _ = fs::remove_file(dir.join("main.db"));
+        let _ = fs::remove_file(dir.join("agent.db"));
+        let _ = fs::remove_file(catalog);
+        let _ = fs::remove_dir(dir);
+        let _ = fs::remove_dir(root);
+        let _ = fs::remove_dir(home.join(".gemini"));
+        let _ = fs::remove_dir(home);
     }
 
     #[test]

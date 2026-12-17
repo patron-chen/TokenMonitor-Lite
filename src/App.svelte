@@ -1137,7 +1137,7 @@
           </div>
           <div class="session-head-line">
             <span class="row-meta session-detail-activity">
-              {#each sessionActivityParts(session, now) as part, index (part.label)}
+              {#each sessionActivityParts(session, now, 'detail') as part, index (part.label)}
                 {#if index > 0}{' · '}{/if}<span title={part.label || undefined}>{part.value}</span>
               {/each}
             </span>
@@ -1151,8 +1151,18 @@
               onclick={() => toggleExchange(exchange.id)}>
               <span class="chevron" aria-hidden="true"></span>
               <span class="exchange-summary">
-                <span class="exchange-title ellipsis" title={exchange.prompt ?? undefined}>{#if exchange.prompt}<span class="you">{local('You ›', '你 ›')}</span> {exchange.prompt}
-                {:else}{local('Recorded turns', '已记录轮次')}{/if}</span>
+                <span class="exchange-title ellipsis" title={exchange.memberId ?? exchange.prompt ?? undefined}>
+                  {#if exchange.memberId}
+                    <span class="you">{exchange.backgroundReview ? local('Background approval ›', '后台审批 ›') : local('Subagent ›', '子代理 ›')}</span>
+                    {exchange.memberId.slice(-8)}
+                  {:else if exchange.prompt}
+                    <span class="you">{local('You ›', '你 ›')}</span> {exchange.prompt}
+                  {:else if exchange.promptAt != null}
+                    {local('Non-text input', '非文本输入')}
+                  {:else}
+                    {local('Recorded turns', '已记录轮次')}
+                  {/if}
+                </span>
                 <span class="row-meta">{[shortSessionTime(exchange.promptAt ?? exchange.lastUsedAt, now),
                   callLabel(exchange.turns.length)].filter(Boolean).join(' · ')}</span>
               </span>

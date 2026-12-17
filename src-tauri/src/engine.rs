@@ -507,8 +507,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
             read_report(&self.scanner, &self.config, &self.sources, period, &span, tools, &self.stopped)?
         }
         else { Report { entries: vec![], sessions: vec![] } };
-        self.sources.fill_codex_titles(&mut report.sessions);
-        self.sources.fill_antigravity_titles(&mut report.sessions);
+        detail::prepare_sessions(&self.sources, &mut report.sessions, true);
         let prices = Pricing::load();
         self.cache.replace(period, &tools.scope(span.key()), Utc::now().timestamp_millis(), report, |entry| prices.cost(entry))
             .map_err(|_| "Could not update the local usage cache.".into())
@@ -604,15 +603,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
 
     fn sync_sessions(&self, mut report: Report, period: Period, prices: &Pricing, titles: bool) -> Result<Sessions, String>
     {
-        if titles
-        {
-            self.sources.fill_codex_titles(&mut report.sessions);
-            self.sources.fill_antigravity_titles(&mut report.sessions);
-        }
-        else
-        {
-            for row in &mut report.sessions { row.title = None; }
-        }
+        detail::prepare_sessions(&self.sources, &mut report.sessions, titles);
         let page = crate::cache::sessions_from_report(report, period, SESSION_LIMIT, |entry| prices.cost(entry))
             .map_err(|_| "Could not prepare the shared session summaries.".to_string())?;
         let omitted = page.total.saturating_sub(page.rows.len() as u64);

@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Session } from './api';
   import { compact, cost, icons, local, number, relativeTime, sessionActivityParts, sessionKey,
-    sessionModelLabel, sessionState, sessionTitle, shortSessionTime, time, toolInfo } from './display';
+    sessionMembers, sessionModelLabel, sessionState, sessionTitle, shortSessionTime, time, toolInfo } from './display';
   import SessionContext from './SessionContext.svelte';
   import SessionModel from './SessionModel.svelte';
 
@@ -13,10 +13,7 @@
   let sessionTime = $derived(row.lastUsedAt ?? row.metrics.startedAt);
   let age = $derived(preview ? relativeTime(sessionTime, now) : '');
   let model = $derived(sessionModelLabel(row) || row.reasoningEffort);
-  let agents = $derived(row.metrics.subagents > 0 ? local(
-    `${row.metrics.subagents} ${row.metrics.subagents === 1 ? 'subagent' : 'subagents'}`,
-    `${row.metrics.subagents} 个子代理`
-  ) : '');
+  let agents = $derived(sessionMembers(row));
   const stateLabel = {
     running: local('Running', '进行中'), waiting: local('Waiting for input', '等待输入'),
     ended: local('Finished', '已完成'), idle: ''
@@ -62,7 +59,7 @@
         <span class="row-meta ellipsis">
           {#if !preview}{tool.name}{#if model || agents}{' · '}{/if}{/if}<SessionModel session={row} />
           {#if row.deviceName}{#if model || !preview}{@render separator()}{/if}<span title={row.deviceName}>{row.deviceName}</span>{/if}
-          {#if agents}{#if model}{@render separator()}{/if}<span class:ellipsis={preview}>{agents}</span>{/if}
+          {#if agents}{#if model}{@render separator()}{/if}<span class:ellipsis={preview} title={agents}>{agents}</span>{/if}
           {#if age}
             {#if model || agents || row.deviceName}{@render separator()}{/if}<span class="session-age ellipsis" title={time(sessionTime)}>
               <span class="session-age-relative">{age}</span><span class="session-age-short">{shortSessionTime(sessionTime, now)}</span>

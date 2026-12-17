@@ -116,9 +116,9 @@ export function splits(counts: Counts, format = number)
 
 export function sessionTitle(session: Session): string
 {
+  if (session.metrics.backgroundReview) return local('Background approval', '后台审批');
   if (session.title) return session.title;
   if (session.deviceId) return local('Session', '会话') + ' ' + session.id.slice(0, 8);
-  if (session.metrics.backgroundReview) return local('Guardian review', '后台审查');
   return session.metrics.workspace || (session.nativeId ?? session.id).slice(0, 12) || '—';
 }
 
@@ -214,13 +214,26 @@ export function callLabel(count: number): string
   return local(`${number(count)} ${count === 1 ? 'call' : 'calls'}`, `${number(count)} 次调用`);
 }
 
-export function sessionActivityParts(session: Session, now: number, view: 'preview' | 'list' = 'list')
+export function sessionMembers(session: Session): string
+{
+  const { subagents, reviews } = session.metrics;
+  return [
+    subagents ? local(`${subagents} ${subagents === 1 ? 'subagent' : 'subagents'}`, `${subagents} 个子代理`) : '',
+    reviews ? local(`${reviews} approval ${reviews === 1 ? 'thread' : 'threads'}`, `${reviews} 个审批线程`) : ''
+  ].filter(Boolean).join(' · ');
+}
+
+export function sessionActivityParts(session: Session, now: number, view: 'preview' | 'list' | 'detail' = 'list')
 {
   const { calls, tokensPerSecond, startedAt } = session.metrics;
+  const members = sessionMembers(session);
   return [
     { value: view !== 'preview' && session.archived ? local('Archived', '已归档') : '', label: local('Session status', '会话状态') },
     { value: view === 'preview' ? '' : shortSessionTime(session.lastUsedAt ?? startedAt, now), label: local('Last used', '最近活动') },
-    { value: calls ? callLabel(calls) : '', label: '' },
+    { value: calls ? callLabel(calls) : '', label: members
+      ? local(`Model calls including ${members}`, `模型调用次数，含 ${members}`) : local('Model calls', '模型调用次数') },
+    { value: view === 'detail' && members ? local(`Includes ${members}`, `含 ${members}`) : '',
+      label: local('Included threads', '已计入的线程') },
     { value: cacheHitLabel(session.usage.counts), label: local('Cache hit', '缓存命中') },
     { value: outputRateLabel(tokensPerSecond), label: local('Average session generation rate', '会话平均生成速率') }
   ].filter(part => part.value);

@@ -274,6 +274,7 @@ export interface SessionMetrics
   calls: number | null;
   tokensPerSecond: number | null;
   subagents: number;
+  reviews: number;
   backgroundReview: boolean;
 }
 
@@ -326,6 +327,8 @@ export interface RequestPerformance
 export interface Exchange
 {
   id: number;
+  memberId?: string;
+  backgroundReview: boolean;
   prompt: string | null;
   promptAt: number | null;
   lastUsedAt: number | null;

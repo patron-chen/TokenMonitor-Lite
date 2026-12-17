@@ -281,6 +281,15 @@ pub struct Session
     pub device_name: Option<String>,
     #[serde(skip)]
     pub sources: Vec<String>,
+    #[serde(skip)]
+    pub members: Vec<SessionMember>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionMember
+{
+    pub id: String,
+    pub review: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -292,6 +301,7 @@ pub struct SessionMetrics
     pub calls: Option<u64>,
     pub tokens_per_second: Option<f64>,
     pub subagents: u64,
+    pub reviews: u64,
     pub background_review: bool,
 }
 

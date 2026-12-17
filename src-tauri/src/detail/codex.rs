@@ -23,7 +23,16 @@ pub(super) fn read_observing(
 {
     let metering = conversation.metering.is_some();
     let mut parser = Parser::new(span, conversation);
-    let result = records_matching(path, false, |line| !metering || metering_line(line), |value| {
+    let result = records_matching(path, false, |line| {
+        // Large attachments and compacted history contain no usage. Keep reading later requests.
+        if line.len() > super::MAX_LINE
+        {
+            let head = &line[..128];
+            if [br#""type":"response_item""#.as_slice(), br#""type":"compacted""#].iter()
+                .any(|tag| head.windows(tag.len()).any(|part| part == *tag)) { return false; }
+        }
+        !metering || metering_line(line)
+    }, |value| {
         parser.record(&value);
         if !parser.fork_prefix && value["payload"]["rate_limits"].is_object()
         {
@@ -31,7 +40,9 @@ pub(super) fn read_observing(
         }
         true
     });
-    parser.flush_pending();
+    // The scanner defers a trailing response until its usage or turn boundary is committed.
+    // The quota ledger can already attribute that response by its stable request ID.
+    if metering { parser.flush_pending(); }
     result
 }
 
@@ -51,6 +62,7 @@ struct Pending
 {
     turn: Turn,
     usage: [u64; 4],
+    compacted: bool,
 }
 
 #[derive(Default)]
@@ -147,6 +159,7 @@ struct Parser<'a>
     effort: Option<String>,
     session: Option<String>,
     fork_prefix: bool,
+    awaiting_agent: bool,
     tools: Vec<String>,
     latest_total: Option<[u64; 4]>,
     clock: RequestClock,
@@ -161,7 +174,7 @@ impl<'a> Parser<'a>
     fn new(span: &'a Span, conversation: &'a mut Conversation) -> Self
     {
         Self {
-            span, conversation, model: None, service_tier: None, effort: None, session: None, fork_prefix: false,
+            span, conversation, model: None, service_tier: None, effort: None, session: None, fork_prefix: false, awaiting_agent: false,
             tools: Vec::new(), latest_total: None, clock: RequestClock::default(), pending: None,
             response_ids: HashSet::new(), previous_prompt: None, other_pool: false,
         }
@@ -172,10 +185,21 @@ impl<'a> Parser<'a>
         let payload = &value["payload"];
         let at = time(&value["timestamp"]);
         let previous = self.previous_prompt.take();
+        // New rollouts apply the child's settings after inherited history. Older ones mark
+        // the handoff with inter_agent_communication_metadata and copy the parent's counters.
+        if self.awaiting_agent && (value["type"] == "inter_agent_communication_metadata" ||
+            (payload["type"] == "thread_settings_applied" || value["type"] == "token_usage_record")
+                && payload["thread_id"].as_str() == self.session.as_deref())
+        {
+            self.awaiting_agent = false;
+            self.fork_prefix = false;
+        }
         match value["type"].as_str()
         {
             Some("session_meta") =>
             {
+                // A spawned rollout may include the parent's complete session_meta as its second row.
+                if self.session.is_some() { return; }
                 self.session = text(&payload["id"]).map(str::to_owned);
                 if let Some(meter) = &mut self.conversation.metering
                 {
@@ -185,13 +209,14 @@ impl<'a> Parser<'a>
                 {
                     self.conversation.native_id = self.session.as_deref().and_then(codex_index_id).map(str::to_owned);
                 }
-                self.fork_prefix = text(&payload["forked_from_id"]).is_some()
-                    || payload.pointer("/source/subagent/thread_spawn").is_some();
+                let spawned = payload.pointer("/source/subagent/thread_spawn").is_some();
+                self.fork_prefix = text(&payload["forked_from_id"]).is_some() || spawned;
+                self.awaiting_agent = spawned && number(&payload["subagent_history_start_ordinal"]).is_some_and(|n| n > 0);
             }
             Some("turn_context") =>
             {
                 self.flush_pending();
-                self.fork_prefix = false;
+                self.fork_prefix = self.awaiting_agent;
                 self.model = model(payload).or_else(|| self.model.clone());
                 // An omitted tier is unknown for this turn, even if the previous turn used Fast.
                 self.service_tier = service_tier(payload);
@@ -224,17 +249,26 @@ impl<'a> Parser<'a>
                     turn.service_tier = service_tier(payload).or_else(|| self.service_tier.clone());
                     turn.response_id = text(&payload["response_id"]).map(str::to_owned);
                     turn.reasoning_exposed = reasoning_exposed;
-                    self.pending = Some(Pending { turn, usage: raw });
+                    self.pending = Some(Pending { turn, usage: raw, compacted: false });
                 }
+            }
+            Some("compacted") =>
+            {
+                if let Some(pending) = &mut self.pending { pending.compacted = true; }
             }
             Some("event_msg") =>
             {
                 match payload["type"].as_str()
                 {
                     Some("user_message") => self.user_prompt(event_prompt(payload), true, at, previous),
-                    Some("task_started") => self.clock.start_turn(at),
+                    Some("task_started") =>
+                    {
+                        self.flush_pending();
+                        self.clock.start_turn(at);
+                    }
                     Some("task_complete" | "turn_aborted") =>
                     {
+                        self.flush_pending();
                         let last_count = self.clock.last_count;
                         self.clock.start_turn(None);
                         self.clock.last_count = last_count;
@@ -290,12 +324,15 @@ impl<'a> Parser<'a>
             {
                 if total == prior
                 {
-                    self.pending = None;
+                    // Compaction has its own response even when the context counter stays flat.
+                    if self.pending.as_ref().is_some_and(|pending| pending.compacted) { self.flush_pending(); }
+                    else { self.pending = None; }
                     return;
                 }
                 if total.iter().zip(prior).all(|(new, old)| *new >= old)
                 {
-                    raw = Some(std::array::from_fn(|i| total[i] - prior[i]));
+                    // Older rollouts can restore historical totals between turns.
+                    raw.get_or_insert_with(|| std::array::from_fn(|i| total[i] - prior[i]));
                 }
                 else if last.is_some_and(|delta| total[0] + total[1] + 2 * (delta[0] + delta[1]) >= prior[0] + prior[1])
                 {
@@ -461,6 +498,62 @@ mod tests
         assert_eq!(conversation.exchanges[0].turns[0].counts.output, Some(6));
         assert_eq!(conversation.exchanges[0].turns[0].counts.cache_read, Some(20));
         assert_eq!(conversation.exchanges[0].tokens, 110);
+    }
+
+    #[test]
+    fn spawned_rollout_skips_parent_context_and_counts_only_committed_responses()
+    {
+        let span = Span::new(Period::AllTime, Utc::now(), chrono_tz::UTC, Weekday::Mon);
+        let mut conversation = Conversation::default();
+        let mut parser = Parser::new(&span, &mut conversation);
+        let count = |last, total| json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "last_token_usage":{"input_tokens":last},"total_token_usage":{"input_tokens":total}
+        }}});
+        let request = |thread, id, tokens| json!({"type":"token_usage_record","payload":{
+            "thread_id":thread,"response_id":id,"usage":{"input_tokens":tokens}
+        }});
+        for row in [
+            json!({"type":"session_meta","payload":{"id":"child","subagent_history_start_ordinal":5,
+                "source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}),
+            json!({"type":"session_meta","payload":{"id":"parent"}}),
+            json!({"type":"turn_context","payload":{"model":"inherited"}}),
+            count(100, 100),
+            json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"child"}}),
+            json!({"type":"turn_context","payload":{"model":"worker"}}),
+            request("parent", "foreign", 100),
+            request("child", "own", 12),
+            count(12, 800),
+            request("child", "compaction", 7),
+            json!({"type":"compacted"}),
+            count(12, 800),
+            request("child", "pending", 5),
+        ] { parser.record(&row); }
+        assert_eq!(parser.session.as_deref(), Some("child"));
+        let group = &conversation.exchanges[0];
+        assert_eq!((group.turns.len(), group.tokens), (2, 19));
+        assert_eq!(group.turns[0].response_id.as_deref(), Some("own"));
+        assert_eq!(group.turns[1].response_id.as_deref(), Some("compaction"));
+    }
+
+    #[test]
+    fn large_attachment_does_not_hide_later_usage_or_commit_an_open_request()
+    {
+        use std::{fs, io::Write};
+        let path = std::env::temp_dir().join(format!("token-monitor-lite-attachment-{}.jsonl", std::process::id()));
+        let mut log = fs::File::create(&path).unwrap();
+        log.write_all(br#"{"type":"response_item","payload":{"type":"message","data":""#).unwrap();
+        log.write_all(&vec![b'a'; super::super::MAX_LINE]).unwrap();
+        log.write_all(b"\"}}\n").unwrap();
+        for row in [
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":12}}}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"open","usage":{"input_tokens":5}}}),
+        ] { writeln!(log, "{row}").unwrap(); }
+        drop(log);
+        let span = Span::new(Period::AllTime, Utc::now(), chrono_tz::UTC, Weekday::Mon);
+        let mut conversation = Conversation::default();
+        assert!(!read(&path, &span, &mut conversation).unwrap());
+        assert_eq!(conversation.exchanges[0].tokens, 12);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

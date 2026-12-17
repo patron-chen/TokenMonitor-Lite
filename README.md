@@ -21,7 +21,11 @@ Token Monitor Lite 受 Token Monitor 启发，是按个人的 Windows 本机用�
 
 首页最近会话在全部统计周期内均展示当前周期最近活跃的会话（默认 5 条，可在「设置 → 外观」中调整为 0–20 条，设为 0 可隐藏），并把可用的模型、思考等级、时间、调用次数、缓存命中和生成速率排在同一行。会话列表和详情顶部显示当前周期的会话平均生成速率。Codex 的上下文占用取自最近一次请求，活跃会话结束一段时间后收起。展开提示摘要可查看逐轮明细，可点击会话 ID 复制。费用显示在会话层。
 
-Antigravity 从执行配置的模型变体读取思考等级，会话摘要显示最新一条有用量的生成记录的档位。DeepSeek Harness 的摘要取最近一份请求配置，逐轮优先显示提供方记录的档位。档位缺失时留空。
+首页、会话列表和同步摘要按主会话汇总。Codex 的子代理和自动审批、Antigravity 的子代理、DeepSeek Harness 的委派会话均按明确的父子关系归组。每次模型请求的 Token、调用次数和费用只计一次。本机详情可分别展开各个子代理和后台审批，查看逐次调用。Antigravity 的非文本输入也会单独分组。
+
+缺少父会话信息的旧审批仍单列为「后台审批」。同名工作区下的独立会话、DeepSeek 的手动分叉都保留独立记录。仅复制的历史用量不重复计入。
+
+Antigravity 从执行配置的模型变体读取思考等级，会话摘要显示主会话最新一条有用量的生成记录的档位。DeepSeek Harness 的摘要取最近一份请求配置，逐轮优先显示提供方记录的档位。档位缺失时留空。
 
 逐轮计时可读取本机 CC Switch 数据库中与响应 ID 对应的路由记录。路由速率取首字到结束，输出至少 100 Token 才显示。思考未外露且有推理计数时，速率注明近似。日志估算以 `≈` 标记，速率含首字等待，输出至少 200 Token 才显示。Antigravity 使用 SQLite 记录的首字等待与后续输出耗时。Codex 需要新版日志的输出项开始时间，开头直接调用工具时省略首字估算。
 
@@ -116,6 +120,8 @@ git push origin v0.2.0
 重新运行可补传缺少的资产。更新清单以该 Release 上的 ZIP 为准。带预发行后缀的版本发布为 Pre-release，Lite 的更新只跟随稳定版。发布后可通过项目 Releases 的 `latest/download/update.json` 匿名读取清单，并核对其中的 SHA-256 与公开 ZIP 一致。
 
 ### 开发与验证
+
+会话适配器统一在 `src-tauri/src/detail/provider.rs` 实现 `SessionProvider` 并注册到 `PROVIDERS`。新增工具时，在 `ToolSelection` 和 `tool_for` 中接入扫描来源。适配器用 `prepare` 补全父子关系和标题，`enrich` 填充列表元数据，`read` 只读取单个原生会话并跳过继承历史。可选的 `key` 规范化 ID，`is_review` 标识自动审批。公共层负责追溯主会话、按周期汇总扫描结果、分组展示明细和按响应 ID 去重。
 
 新增 HTTP 调用使用 `scripts/windows-http.ps1` 的 `Invoke-LiteHttpRequest`。它接收目标 URI、方法、请求头和请求体，下载文件时传入 `OutFile` 和 `MaxBytes`。代理选择集中在 `Get-LiteProxy`，各提供方只负责构造请求和解析响应。
 

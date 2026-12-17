@@ -83,8 +83,8 @@ fn files(root: &Path, tool: &str, cutoff: i64, depth: usize, output: &mut Vec<So
         let modified = (time.max(wal_time) / 1_000_000) as i64;
         if modified >= cutoff
         {
-            // Re-read available Codex rollouts once to pick up explicitly recorded service tiers.
-            let version = if tool == "codex" { "tier1/" } else { "" };
+            // Refresh older Codex request rows once to exclude copied subagent history.
+            let version = if tool == "codex" { "tier2/" } else { "" };
             output.push(SourceFile { path, stamp: format!("{version}{time}/{size}/{wal_time}/{wal_size}"), modified });
         }
     }

@@ -1,16 +1,18 @@
 mod antigravity;
 mod codex;
 mod dsh;
+mod provider;
 mod timing;
 
-use std::{fs::File, io::{self, BufRead, BufReader, Read}, path::{Path, PathBuf}};
+use std::{collections::HashSet, fs::File, io::{self, BufRead, BufReader, Read}, path::Path};
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{model::{Session, Span, TokenCounts, PAGE_SIZE}, session_metadata::CodexMetadata, sources::Sources};
+use crate::{model::{Session, Span, TokenCounts, PAGE_SIZE}, sources::Sources};
 pub(crate) use codex::context_effort as codex_context_effort;
+pub(crate) use provider::{enrich_sessions, prepare_sessions, SessionIndex};
 use timing::{Performance, TranscriptTiming};
 
 const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -35,11 +37,14 @@ pub struct Detail
     pub observed_tokens: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Exchange
 {
     id: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_id: Option<String>,
+    background_review: bool,
     prompt: Option<String>,
     prompt_at: Option<i64>,
     last_used_at: Option<i64>,
@@ -94,7 +99,7 @@ struct Conversation
 {
     exchanges: Vec<Exchange>,
     active: Option<usize>,
-    next_prompt: Option<(String, Option<i64>)>,
+    pending: Exchange,
     native_id: Option<String>,
     metering: Option<MeteredFile>,
 }
@@ -143,9 +148,14 @@ impl Conversation
 {
     fn prompt(&mut self, text: String, at: Option<i64>)
     {
+        self.begin(Exchange { prompt: Some(text), prompt_at: at, ..Exchange::default() });
+    }
+
+    fn begin(&mut self, exchange: Exchange)
+    {
         if self.metering.is_some() { return; }
         self.active = None;
-        self.next_prompt = Some((text, at));
+        self.pending = exchange;
     }
 
     fn add(&mut self, span: &Span, turn: Turn, standalone: bool)
@@ -162,26 +172,16 @@ impl Conversation
             }
             return;
         }
-        if standalone
+        if standalone || self.active.is_none()
         {
-            let mut group = self.empty_exchange(None);
+            let mut group = if standalone { Exchange::default() } else { std::mem::take(&mut self.pending) };
+            group.id = self.exchanges.len();
+            if !standalone { self.active = Some(group.id); }
             group.add(turn);
             self.exchanges.push(group);
             return;
         }
-        if self.active.is_none()
-        {
-            let prompt = self.next_prompt.take();
-            self.exchanges.push(self.empty_exchange(prompt));
-            self.active = Some(self.exchanges.len() - 1);
-        }
         self.exchanges[self.active.expect("active exchange")].add(turn);
-    }
-
-    fn empty_exchange(&self, prompt: Option<(String, Option<i64>)>) -> Exchange
-    {
-        let (prompt, prompt_at) = prompt.map(|(text, at)| (Some(text), at)).unwrap_or_default();
-        Exchange { id: self.exchanges.len(), prompt, prompt_at, last_used_at: None, tokens: 0, turns: Vec::new() }
     }
 }
 
@@ -195,70 +195,47 @@ impl Exchange
     }
 }
 
-// Both session views use the same source lookup and exhaustively handle each reader.
-enum SessionReader
+fn read_session(sources: &Sources, session: &Session, span: &Span, conversation: &mut Conversation)
+    -> Option<io::Result<bool>>
 {
-    Codex,
-    Antigravity(Vec<PathBuf>),
-    Dsh(Option<PathBuf>),
-    Unsupported,
-}
+    let adapter = provider::for_tool(&session.tool)?;
+    let mut result = adapter.read(sources, session, &session.id, span, conversation);
+    if session.members.is_empty() { return result; }
 
-impl SessionReader
-{
-    fn for_session(sources: &Sources, session: &Session) -> Self
+    // Each child has its own parser state. Keep the root ID and user prompts separate.
+    let mut seen: HashSet<_> = conversation.exchanges.iter().flat_map(|exchange| &exchange.turns)
+        .filter_map(|turn| turn.response_id.clone()).collect();
+    for member in &session.members
     {
-        match session.tool.as_str()
+        let mut child = Conversation::default();
+        let Some(read) = adapter.read(sources, session, &member.id, span, &mut child) else { continue };
+        result = Some(match (result, read)
         {
-            "codex" => Self::Codex,
-            "antigravity" => Self::Antigravity(sources.antigravity_files(&session.id, &session.sources)),
-            "dsh" => Self::Dsh(dsh::find(sources, &session.id)),
-            _ => Self::Unsupported,
-        }
-    }
-
-    fn enrich(&self, sources: &Sources, catalog: &CodexMetadata, session: &mut Session)
-    {
-        session.native_id = Some(session.id.clone());
-        match self
+            (Some(Err(error)), _) | (_, Err(error)) => Err(error),
+            (Some(Ok(partial)), Ok(more)) => Ok(partial || more),
+            (None, other) => other,
+        });
+        let mut group = Exchange {
+            id: conversation.exchanges.len(),
+            member_id: Some(child.native_id.unwrap_or_else(|| adapter.key(&member.id).to_owned())),
+            background_review: member.review,
+            ..Exchange::default()
+        };
+        for turn in child.exchanges.into_iter().flat_map(|exchange| exchange.turns)
         {
-            Self::Codex => catalog.enrich(sources, session),
-            Self::Antigravity(files) => session.reasoning_effort = antigravity::latest_effort(files),
-            Self::Dsh(file) => session.reasoning_effort = file.as_deref().and_then(dsh::latest_effort),
-            Self::Unsupported => {}
+            if turn.response_id.as_ref().is_some_and(|id| !seen.insert(id.clone())) { continue; }
+            group.add(turn);
         }
+        if !group.turns.is_empty() { conversation.exchanges.push(group); }
     }
-
-    fn read(
-        &self, sources: &Sources, session: &Session, span: &Span, conversation: &mut Conversation,
-    ) -> Option<io::Result<bool>>
-    {
-        match self
-        {
-            Self::Codex => sources.codex_file(&session.id).map(|file| codex::read(&file, span, conversation)),
-            Self::Antigravity(files) => (!files.is_empty()).then(|| antigravity::read(files, &session.models, span, conversation)),
-            Self::Dsh(file) => file.as_deref().map(|file| dsh::read(file, span, conversation)),
-            Self::Unsupported => None,
-        }
-    }
-}
-
-pub(crate) fn enrich_sessions(sources: &Sources, sessions: &mut [Session])
-{
-    let catalog = CodexMetadata::new(sources, sessions);
-    for session in sessions
-    {
-        SessionReader::for_session(sources, session).enrich(sources, &catalog, session);
-    }
+    result
 }
 
 pub fn read(sources: &Sources, mut session: Session, span: &Span, sort: Sort, page: u32) -> Detail
 {
-    let reader = SessionReader::for_session(sources, &session);
-    let catalog = CodexMetadata::new(sources, std::slice::from_ref(&session));
-    reader.enrich(sources, &catalog, &mut session);
+    enrich_sessions(sources, std::slice::from_mut(&mut session));
     let mut conversation = Conversation::default();
-    let result = reader.read(sources, &session, span, &mut conversation);
+    let result = read_session(sources, &session, span, &mut conversation);
     if conversation.native_id.is_some() { session.native_id = conversation.native_id; }
     let observed_tokens = conversation.exchanges.iter().map(|group| group.tokens).sum();
     let status = match result
@@ -409,7 +386,9 @@ fn add_tool(tools: &mut Vec<String>, name: Option<&str>)
 mod tests
 {
     use super::*;
-    use crate::settings::ToolSelection;
+    use crate::{cache::{Cache, Report}, model::Period, settings::ToolSelection};
+    use serde_json::json;
+    use std::fs;
 
     pub(super) fn session(tool: &str, id: &str) -> Session
     {
@@ -417,18 +396,76 @@ mod tests
             tool: tool.into(), id: id.into(), title: String::new(), models: Vec::new(), last_used_at: None,
             usage: Default::default(), metrics: Default::default(), model_usage: Vec::new(), native_id: None,
             reasoning_effort: None, latest_model: None, archived: false, activity: None, context: None, sources: Vec::new(),
-            device_id: None, device_name: None,
+            device_id: None, device_name: None, members: Vec::new(),
         }
+    }
+
+    #[test]
+    fn codex_detail_groups_rollout_and_uuid_links_without_replaying_responses()
+    {
+        let home = std::env::temp_dir().join(format!("token-monitor-lite-members-{}", std::process::id()));
+        let sources = Sources::from_home(Some(home.clone()));
+        let dir = sources.codex_sessions();
+        fs::create_dir_all(&dir).unwrap();
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        let main = format!("rollout-2026-12-01T01-02-03-{uuid}");
+        let request = |id, n| json!({"type":"token_usage_record","payload":{"response_id":id,"usage":{"input_tokens":n}}});
+        let write = |id: &str, rows: Vec<Value>| {
+            let mut log = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            log.push_str("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+            fs::write(dir.join(format!("{id}.jsonl")), log).unwrap();
+        };
+        write(&main, vec![json!({"type":"event_msg","payload":{"type":"user_message","message":"Main"}}), request("a", 40)]);
+        write("worker", vec![request("a", 40), request("b", 20)]);
+        write("approval", vec![request("c", 5)]);
+        let mut report: Report = serde_json::from_value(json!({
+            "entries":[
+                {"client":"codex","sessionId":main,"model":"a","input":40,"messageCount":1},
+                {"client":"codex","sessionId":"worker","model":"a","input":20,"messageCount":1},
+                {"client":"codex","sessionId":"approval","model":"codex-auto-review","input":5,"messageCount":1},
+                {"client":"codex","sessionId":"unlinked","model":"codex-auto-review","input":2}
+            ],
+            "sessions":[
+                {"client":"codex","sessionId":main,"title":"Private"},
+                {"client":"codex","sessionId":"worker","parentSessionId":uuid},
+                {"client":"codex","sessionId":"approval","parentSessionId":"worker"}
+            ]
+        })).unwrap();
+        prepare_sessions(&sources, &mut report.sessions, false);
+        let db = home.join("cache.sqlite");
+        let cache = Cache::new(db.clone()).unwrap();
+        let period = Period::AllTime;
+        cache.replace(period, "all", 1, report, |_| (None, true)).unwrap();
+        assert_eq!(cache.summary(period, "all").unwrap().usage.tokens, 67);
+        let orphan = cache.session(period, "all", "codex", "unlinked").unwrap().unwrap();
+        assert!(orphan.metrics.background_review);
+        let root = cache.session(period, "all", "codex", &main).unwrap().unwrap();
+        assert!(root.title.is_empty());
+        assert_eq!((root.metrics.calls, root.members.len()), (Some(3), 2));
+        let span = Span { zone: chrono_tz::UTC, start: None, end: None };
+        let page = read(&sources, root, &span, Sort::Tokens, 0);
+        assert_eq!((page.status, page.total, page.observed_tokens), ("ready", 3, 65));
+        assert_eq!(page.exchanges[0].prompt.as_deref(), Some("Main"));
+        assert_eq!(page.exchanges[1].member_id.as_deref(), Some("worker"));
+        assert_eq!(page.exchanges[1].tokens, 20);
+        assert_eq!(page.exchanges[2].member_id.as_deref(), Some("approval"));
+        assert!(page.exchanges[2].background_review);
+
+        let _ = fs::remove_file(dir.join(format!("{main}.jsonl")));
+        let _ = fs::remove_file(dir.join("worker.jsonl"));
+        let _ = fs::remove_file(dir.join("approval.jsonl"));
+        let _ = fs::remove_file(db);
+        let _ = fs::remove_dir(dir);
+        let _ = fs::remove_dir(sources.codex_root());
+        let _ = fs::remove_dir(home);
     }
 
     #[test]
     fn every_tracked_tool_has_a_reader_for_both_session_views()
     {
-        let sources = Sources::from_home(Some(std::env::temp_dir().join("token-monitor-lite-no-session-fixture")));
         for tool in ToolSelection::IDS
         {
-            let session = session(tool, "fixture");
-            assert!(!matches!(SessionReader::for_session(&sources, &session), SessionReader::Unsupported), "{tool}");
+            assert!(provider::for_tool(tool).is_some(), "{tool}");
         }
     }
 }

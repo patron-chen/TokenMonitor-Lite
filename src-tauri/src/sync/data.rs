@@ -149,7 +149,7 @@ impl SharedSession
                 calls: self.calls, tokens_per_second: self.tokens_per_second, ..SessionMetrics::default()
             },
             device_id: Some(device.snapshot.device_id.clone()), device_name: Some(device.snapshot.name.clone()),
-            sources: Vec::new(), model_usage: Vec::new(), native_id: None, reasoning_effort: None,
+            sources: Vec::new(), members: Vec::new(), model_usage: Vec::new(), native_id: None, reasoning_effort: None,
             latest_model: None, archived: false, activity: None, context: None,
         }
     }

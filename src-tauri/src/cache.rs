@@ -1,11 +1,11 @@
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, HashMap}, path::PathBuf, time::Duration};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Deserialize;
 
 use crate::{
-    model::{output_rate, tool_for, DailyUsage, Period, Session, SessionMetrics, SessionModel, SessionPage, Summary, TokenCounts, Usage, PAGE_SIZE},
-    sources::codex_index_id,
+    detail::SessionIndex,
+    model::{output_rate, DailyUsage, Period, Session, SessionMember, SessionMetrics, SessionModel, SessionPage, Summary, TokenCounts, Usage, PAGE_SIZE},
 };
 
 const CREATE_SCHEMA: &str = "
@@ -25,6 +25,11 @@ const CREATE_SCHEMA: &str = "
         timed_ms INTEGER NOT NULL, subagents INTEGER NOT NULL,
         background_review INTEGER NOT NULL,
         PRIMARY KEY(period, tool, session)
+    );
+    CREATE TABLE IF NOT EXISTS session_members (
+        period TEXT NOT NULL, tool TEXT NOT NULL, session TEXT NOT NULL,
+        member TEXT NOT NULL, review INTEGER NOT NULL,
+        PRIMARY KEY(period, tool, session, member)
     );
     CREATE TABLE IF NOT EXISTS activity_days (date TEXT PRIMARY KEY, tokens INTEGER NOT NULL);
 ";
@@ -81,7 +86,7 @@ struct Metrics
     calls: Option<u64>,
     timed_output: u64,
     timed_ms: u64,
-    parent: Option<String>,
+    members: BTreeMap<String, bool>,
     background_review: bool,
 }
 
@@ -93,9 +98,7 @@ impl Metrics
         {
             self.started_at = Some(self.started_at.map_or(start, |previous| previous.min(start)));
         }
-        if self.parent.is_none() { self.parent = meta.and_then(|row| row.parent_session_id.clone()); }
         if self.workspace.is_none() { self.workspace = entry.workspace_label.clone(); }
-        self.background_review |= entry.source == "codex" && entry.model == "codex-auto-review";
         if let Some(count) = entry.message_count { self.calls = Some(self.calls.unwrap_or(0) + count); }
         let performance = &entry.performance;
         // Match the original's timed generated subtotal, including disjoint reasoning.
@@ -226,6 +229,15 @@ impl Cache
         if let Some(row) = &mut row
         {
             read_metrics(&connection, period, std::slice::from_mut(row))?;
+            if row.metrics.subagents + row.metrics.reviews > 0
+            {
+                let mut members = connection.prepare(
+                    "SELECT member, review FROM session_members WHERE period = ?1 AND tool = ?2 AND session = ?3 ORDER BY member"
+                )?;
+                row.members = members.query_map(params![period.key(), tool, id], |record| Ok(SessionMember {
+                    id: record.get(0)?, review: record.get(1)?,
+                }))?.collect::<rusqlite::Result<_>>()?;
+            }
         }
         Ok(row)
     }
@@ -236,14 +248,11 @@ fn replace_rows(
     price: impl Fn(&Entry) -> (Option<f64>, bool),
 ) -> rusqlite::Result<()>
 {
-    let mut metadata = HashMap::new();
-    for session in &report.sessions
-    {
-        metadata.insert((session.source.as_str(), session.session_id.as_str()), session);
-    }
+    let index = SessionIndex::new(&report.sessions);
     let tx = connection.transaction()?;
     tx.execute("DELETE FROM usage_entries WHERE period = ?1", [period.key()])?;
     tx.execute("DELETE FROM session_metrics WHERE period = ?1", [period.key()])?;
+    tx.execute("DELETE FROM session_members WHERE period = ?1", [period.key()])?;
     let mut metrics = HashMap::<(&str, &str), Metrics>::new();
     {
         let mut statement = tx.prepare_cached(
@@ -251,41 +260,50 @@ fn replace_rows(
         )?;
         for entry in &report.entries
         {
-            let Some(tool) = tool_for(&entry.source) else { continue };
-            let id = entry.session_id.as_deref().unwrap_or("");
-            let meta = metadata.get(&(entry.source.as_str(), id)).copied();
-            let title = meta.and_then(|item| item.title.as_deref()).unwrap_or("").trim();
-            let last_used = meta.and_then(|item| item.last_active_ms).filter(|millis| *millis > 0);
+            // Re-key each scanner row once. Never insert a second, rolled-up usage row.
+            let Some(group) = index.group(entry) else { continue };
+            let tool = group.tool;
+            let original = entry.session_id.as_deref().unwrap_or("");
+            let id = group.id;
+            let last_used = group.meta.and_then(|item| item.last_active_ms).filter(|millis| *millis > 0);
             let (cost, missing_price) = price(entry);
             let tokens = entry.counts;
             statement.execute(params![
-                period.key(), entry.source, tool, id, title, entry.model, last_used,
+                period.key(), entry.source, tool, id, group.title, entry.model, last_used,
                 tokens.input, tokens.output, tokens.cache_read, tokens.cache_write, tokens.reasoning,
                 cost, missing_price,
             ])?;
-            if !id.is_empty() { metrics.entry((tool, id)).or_default().add(entry, meta); }
+            if !id.is_empty()
+            {
+                let item = metrics.entry((tool, id)).or_default();
+                item.add(entry, group.meta);
+                if id == original
+                {
+                    item.background_review |= group.review;
+                    if entry.workspace_label.is_some() { item.workspace.clone_from(&entry.workspace_label); }
+                }
+                else
+                {
+                    *item.members.entry(original.to_owned()).or_default() |= group.review;
+                }
+            }
         }
     }
     {
-        let mut subagents = HashMap::<(&str, &str), u64>::new();
-        for (&(tool, id), item) in &metrics
-        {
-            let Some(parent) = item.parent.as_deref() else { continue };
-            let parent = session_ref(tool, parent);
-            if !item.background_review && parent != session_ref(tool, id)
-            {
-                *subagents.entry((tool, parent)).or_default() += 1;
-            }
-        }
         let mut statement = tx.prepare_cached(
             "INSERT INTO session_metrics VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
         )?;
+        let mut members = tx.prepare_cached("INSERT INTO session_members VALUES (?1, ?2, ?3, ?4, ?5)")?;
         for (&(tool, id), item) in &metrics
         {
+            for (member, review) in &item.members
+            {
+                members.execute(params![period.key(), tool, id, member, review])?;
+            }
             statement.execute(params![
                 period.key(), tool, id, item.started_at, item.workspace, item.calls,
                 item.timed_output, item.timed_ms,
-                subagents.get(&(tool, session_ref(tool, id))).copied().unwrap_or(0), item.background_review,
+                item.members.values().filter(|&&review| !review).count(), item.background_review,
             ])?;
         }
     }
@@ -301,11 +319,6 @@ pub(crate) fn sessions_from_report(
     connection.execute_batch(CREATE_SCHEMA)?;
     replace_rows(&mut connection, period, "sync", 0, report, price)?;
     read_sessions(&connection, period, "sync", None, "", 0, limit)
-}
-
-fn session_ref<'a>(tool: &str, id: &'a str) -> &'a str
-{
-    if tool == "codex" { codex_index_id(id).unwrap_or(id) } else { id }
 }
 
 fn snapshot_time(connection: &Connection, period: Period, range_key: &str) -> rusqlite::Result<Option<i64>>
@@ -356,6 +369,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session>
         models: split_names(row.get(3)?),
         last_used_at: row.get(4)?,
         sources: split_names(row.get(5)?),
+        members: Vec::new(),
         usage: record_usage(row, 6)?,
         metrics: SessionMetrics::default(),
         model_usage: Vec::new(),
@@ -373,7 +387,8 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session>
 fn read_metrics(connection: &Connection, period: Period, rows: &mut [Session]) -> rusqlite::Result<()>
 {
     let mut metrics = connection.prepare(
-        "SELECT started_at, workspace, calls, timed_output, timed_ms, subagents, background_review
+        "SELECT started_at, workspace, calls, timed_output, timed_ms, subagents, background_review,
+            (SELECT COUNT(*) FROM session_members WHERE period = ?1 AND tool = ?2 AND session = ?3 AND review = 1)
          FROM session_metrics WHERE period = ?1 AND tool = ?2 AND session = ?3",
     )?;
     let mut models = connection.prepare(
@@ -392,6 +407,7 @@ fn read_metrics(connection: &Connection, period: Period, rows: &mut [Session]) -
             tokens_per_second: output_rate(record.get(3)?, record.get(4)?),
             subagents: record.get(5)?,
             background_review: record.get(6)?,
+            reviews: record.get(7)?,
         })).optional()?.unwrap_or_default();
         if row.models.len() > 1
         {
@@ -441,7 +457,39 @@ mod tests
     use serde_json::json;
 
     #[test]
-    fn session_metrics_use_only_timed_generated_tokens()
+    fn groups_antigravity_usage_before_pagination_even_without_shared_titles()
+    {
+        let report: Report = serde_json::from_value(json!({
+            "entries": [
+                {"client":"antigravity-extension","sessionId":"agent","model":"a","input":12,"output":6,
+                    "messageCount":2,"performance":{"totalDurationMs":1000,"timedOutputTokens":6}},
+                {"client":"antigravity-extension","sessionId":"agent","model":"b","input":7,"messageCount":1},
+                {"client":"antigravity-extension","sessionId":"main","model":"a","input":30,"output":10,
+                    "messageCount":1,"workspaceLabel":"Project","performance":{"totalDurationMs":3000,"timedOutputTokens":10}},
+                {"client":"antigravity-extension","sessionId":"other","model":"a","input":9,"workspaceLabel":"Project"}
+            ],
+            "sessions": [
+                {"client":"antigravity-extension","sessionId":"main","firstActiveMs":10,"lastActiveMs":20},
+                {"client":"antigravity-extension","sessionId":"agent","parentSessionId":"main","firstActiveMs":15,"lastActiveMs":40},
+                {"client":"antigravity-extension","sessionId":"other","lastActiveMs":30}
+            ]
+        })).unwrap();
+        let page = sessions_from_report(report, Period::Today, 1, |_| (Some(0.25), false)).unwrap();
+        assert_eq!((page.total, page.rows.len()), (2, 1));
+        let main = &page.rows[0];
+        assert_eq!(main.id, "main");
+        assert!(main.title.is_empty());
+        assert_eq!(main.metrics.subagents, 1);
+        assert_eq!(main.metrics.calls, Some(4));
+        assert_eq!(main.metrics.tokens_per_second, Some(4.0));
+        assert_eq!((main.metrics.started_at, main.last_used_at), (Some(10), Some(40)));
+        assert_eq!(main.usage.tokens, 65);
+        assert_eq!(main.usage.cost_usd, Some(0.75));
+        assert_eq!(main.model_usage.iter().map(|model| model.tokens).collect::<Vec<_>>(), [58, 7]);
+    }
+
+    #[test]
+    fn codex_members_roll_up_once_and_only_timed_output_contributes_to_speed()
     {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(CREATE_SCHEMA).unwrap();
@@ -452,29 +500,31 @@ mod tests
                         "totalDurationMs":2000,"timedOutputTokens":6,"timedReasoningTokens":4
                     }},
                 {"client":"codex","model":"b","sessionId":"main","input":40,"output":6,"reasoning":4,"messageCount":1},
-                {"client":"codex","model":"a","sessionId":"child","input":11},
-                {"client":"codex","model":"codex-auto-review","sessionId":"review","input":12}
+                {"client":"codex","model":"a","sessionId":"child","input":11,"messageCount":2},
+                {"client":"codex","model":"codex-auto-review","sessionId":"review","input":12,"messageCount":1}
             ],
             "sessions": [
                 {"client":"codex","sessionId":"main","firstActiveMs":30,"lastActiveMs":100},
                 {"client":"codex","sessionId":"child","parentSessionId":"main"},
-                {"client":"codex","sessionId":"review","parentSessionId":"main"}
+                {"client":"codex","sessionId":"review","parentSessionId":"child"}
             ]
         })).unwrap();
         replace_rows(&mut db, Period::Today, "today", 120, report, |_| (None, true)).unwrap();
         let preview = read_sessions(&db, Period::Today, "today", None, "", 0, 1).unwrap();
-        assert_eq!((preview.rows.len(), preview.total), (1, 3));
+        assert_eq!((preview.rows.len(), preview.total), (1, 1));
         let main = &preview.rows[0];
-        assert_eq!(main.usage.tokens, 100);
+        assert_eq!(main.usage.tokens, 123);
+        assert_eq!(summary(&db, Period::Today, "today").unwrap().usage.tokens, 123);
         assert_eq!(main.metrics.started_at, Some(30));
-        assert_eq!(main.metrics.calls, Some(3));
+        assert_eq!(main.metrics.calls, Some(6));
         assert_eq!(main.metrics.tokens_per_second, Some(5.0));
         assert_eq!(main.metrics.workspace.as_deref(), Some("Project"));
         assert_eq!(main.metrics.subagents, 1);
-        assert_eq!(main.model_usage.iter().map(|model| model.tokens).collect::<Vec<_>>(), [50, 50]);
+        assert_eq!(main.metrics.reviews, 1);
+        assert!(!main.metrics.background_review);
+        assert_eq!(main.model_usage.iter().map(|model| model.tokens).collect::<Vec<_>>(), [61, 50, 12]);
         let review = read_sessions(&db, Period::Today, "today", None, "review", 0, PAGE_SIZE).unwrap();
-        assert!(review.rows[0].metrics.background_review);
-        assert_eq!(review.rows[0].metrics.tokens_per_second, None);
+        assert_eq!(review.rows[0].id, "main");
     }
 
     #[test]

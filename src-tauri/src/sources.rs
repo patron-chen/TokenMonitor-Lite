@@ -85,7 +85,9 @@ impl Sources
         let dated = id.strip_prefix("rollout-").and_then(|rest| rest.get(..10)).filter(|date| {
             date.bytes().enumerate().all(|(index, byte)| if index == 4 || index == 7 { byte == b'-' } else { byte.is_ascii_digit() })
         });
-        for extension in ["jsonl", "jsonl.zst"]
+        // Most completed agent rollouts are compressed. Check dated paths before walking the archive.
+        let extensions = ["jsonl", "jsonl.zst", "jsonl.zstd"];
+        for extension in extensions
         {
             let name = format!("{id}.{extension}");
             for root in &roots
@@ -104,6 +106,10 @@ impl Sources
                     }
                 }
             }
+        }
+        for extension in extensions
+        {
+            let name = format!("{id}.{extension}");
             for root in &roots
             {
                 if let Some(file) = find_file(root, &name, 12)
@@ -115,9 +121,9 @@ impl Sources
         None
     }
 
-    pub fn dsh_files(&self, id: &str) -> Vec<PathBuf>
+    pub fn dsh_files(&self, id: Option<&str>) -> Vec<PathBuf>
     {
-        if !safe_id(id)
+        if id.is_some_and(|value| !safe_id(value))
         {
             return Vec::new();
         }
@@ -136,7 +142,7 @@ impl Sources
                 if let Some((_, _, path)) = files.into_iter().next()
                 {
                     // Prefer the session directory, then try the header IDs on demand.
-                    if session.file_name().is_some_and(|name| name == id)
+                    if id.is_some_and(|id| session.file_name().is_some_and(|name| name == id))
                     {
                         return vec![path];
                     }
@@ -213,9 +219,9 @@ impl Sources
         locations.into_iter().map(|path| format!("antigravity-extension:{}", path.display())).collect::<Vec<_>>().join(",")
     }
 
-    pub fn fill_antigravity_titles(&self, sessions: &mut [SessionMeta])
+    pub fn fill_antigravity_metadata(&self, sessions: &mut [SessionMeta])
     {
-        if !sessions.iter().any(|row| row.source.starts_with("antigravity-") && row.title.is_none()) { return; }
+        if !sessions.iter().any(|row| row.source.starts_with("antigravity-")) { return; }
         for (root, source) in self.antigravity_ide_roots().map(|root| (root, "antigravity-extension"))
             .chain(std::iter::once((&self.antigravity_cli, "antigravity-cli")))
         {
@@ -223,16 +229,7 @@ impl Sources
             let database = parent.join("conversation_summaries.db");
             if !database.is_file() { continue; }
             let Ok(connection) = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY) else { continue };
-            let Ok(mut select) = connection.prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ?1") else { continue };
-            for row in sessions.iter_mut().filter(|row| row.source == source && row.title.is_none())
-            {
-                let id = &row.session_id;
-                if let Ok(Some(title)) = select.query_row([id], |match_row| match_row.get::<_, Option<String>>(0))
-                {
-                    let title: String = title.trim().chars().take(160).collect();
-                    if !title.is_empty() { row.title = Some(title); }
-                }
-            }
+            apply_antigravity_catalog(&connection, source, sessions);
         }
     }
 
@@ -251,10 +248,43 @@ impl Sources
             }).collect();
         for session in sessions.iter_mut().filter(|session| session.source == "codex" && session.title.is_none())
         {
-            if let Some(id) = codex_index_id(&session.session_id)
+            let owner = session.parent_session_id.as_deref().unwrap_or(&session.session_id);
+            if let Some(id) = codex_index_id(owner)
             {
                 session.title = titles.get(id).cloned();
             }
+        }
+    }
+}
+
+fn apply_antigravity_catalog(db: &Connection, source: &str, sessions: &mut [SessionMeta])
+{
+    // Follow explicit links even if an ancestor had no calls in the selected period.
+    // UNION visits a given conversation only once. Older catalogs only provide titles.
+    let Ok(mut select) = db.prepare(
+        "WITH RECURSIVE family(id, title, parent) AS (
+            SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1
+            UNION
+            SELECT c.conversation_id, c.title, c.parent_conversation_id FROM conversation_summaries c
+            JOIN family f ON c.conversation_id = f.parent
+         ) SELECT id, title FROM family WHERE parent IS NULL OR parent = ''"
+    ).or_else(|_| db.prepare(
+        "SELECT conversation_id, title FROM conversation_summaries WHERE conversation_id = ?1"
+    )) else { return };
+    for row in sessions.iter_mut().filter(|row| row.source == source && row.parent_session_id.is_none())
+    {
+        let Ok((id, title)) = select.query_row([&row.session_id], |record| {
+            Ok((record.get::<_, String>(0)?, record.get::<_, Option<String>>(1)?))
+        }) else { continue };
+        if id != row.session_id && safe_id(&id)
+        {
+            row.parent_session_id = Some(id);
+            row.title = None;
+        }
+        if row.title.is_none()
+        {
+            row.title = title.map(|value| value.trim().chars().take(160).collect::<String>())
+                .filter(|value| !value.is_empty());
         }
     }
 }
@@ -339,6 +369,20 @@ fn dsh_version(name: &str) -> Option<(u32, bool)>
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn older_antigravity_catalogs_supply_titles_without_grouping()
+    {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT);
+            INSERT INTO conversation_summaries VALUES ('a',' Project '),('b','Project');").unwrap();
+        let mut rows: Vec<SessionMeta> = serde_json::from_str(r#"[
+            {"client":"antigravity-cli","sessionId":"a"},
+            {"client":"antigravity-cli","sessionId":"b"}
+        ]"#).unwrap();
+        apply_antigravity_catalog(&db, "antigravity-cli", &mut rows);
+        assert!(rows.iter().all(|row| row.title.as_deref() == Some("Project") && row.parent_session_id.is_none()));
+    }
 
     #[test]
     fn source_names_are_bounded_to_session_ids()
