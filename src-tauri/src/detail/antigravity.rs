@@ -263,8 +263,7 @@ fn variant_effort(model: &str) -> Option<&'static str>
     {
         return None;
     }
-    ["extra-low", "extra-high", "minimal", "low", "medium", "high", "xhigh", "max"].into_iter()
-        .find(|&level| model.strip_suffix(level).is_some_and(|prefix| prefix.ends_with('-')))
+    crate::model::effort_suffix(model)
 }
 
 fn parse_usage(usage: &[u8]) -> TokenCounts

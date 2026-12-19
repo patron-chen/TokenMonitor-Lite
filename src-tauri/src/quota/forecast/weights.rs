@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Amount, MIN_POINTS};
 
@@ -16,6 +16,14 @@ pub(super) struct Request
 impl Request
 {
     pub(super) fn billable(&self) -> bool { self.speed_factor > 0.0 && self.amount.tokens > 0 }
+
+    pub(super) fn priced(&self) -> bool { !self.amount.missing && self.amount.usd.is_some() }
+
+    // Filter individual requests before summing. A partial component cost is not a full request price.
+    pub(super) fn forecast_amount(&self) -> Amount
+    {
+        if self.priced() { self.amount } else { Amount { tokens: self.amount.tokens, usd: None, missing: true } }
+    }
 }
 
 // Included allowance at the same model's Standard speed, per the 2026-11-21 speed table.
@@ -38,6 +46,18 @@ pub(super) struct Models(HashMap<(String, Option<String>), usize>);
 
 impl Models
 {
+    pub(super) fn names(&self, ids: &HashSet<Option<usize>>) -> Vec<String>
+    {
+        if ids.is_empty() { return Vec::new(); }
+        // The same model can have several learned rates for different service tiers.
+        let mut names: Vec<_> = self.0.iter().filter(|(_, id)| ids.contains(&Some(**id)))
+            .map(|((name, _), _)| name.clone()).collect();
+        if ids.contains(&None) { names.push("unknown".into()); }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     pub(super) fn identify(&mut self, tool: &str, model: &str, tier: Option<&str>) -> (Option<usize>, f64)
     {
         let model = model.trim().to_ascii_lowercase();
@@ -69,7 +89,7 @@ impl Workload
         let mut result = Self::default();
         for event in events.filter(|event| event.billable())
         {
-            result.amount.add(event.amount);
+            result.amount.add(event.forecast_amount());
             result.calls += 1;
             result.oldest = Some(result.oldest.map_or(event.at, |at| at.min(event.at)));
             if let Some(model) = event.model

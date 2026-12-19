@@ -207,6 +207,7 @@ export interface QuotaForecast
   usedTokens: number | null;
   usedUsd: number | null;
   missingPrice: boolean;
+  missingPriceModels: string[];
   partial: boolean;
   totalTokens: number | null;
   totalUsd: number | null;
@@ -380,6 +381,7 @@ export const backend = {
     cachedCodexResetForecast: CodexResetForecast | null; cachedActivity: Activity | null; systemLanguage: UiLanguage;
   }>('get_view_state'),
   remember: (view: ViewState) => invoke<void>('remember_view', { view }),
+  rememberSize: () => invoke<void>('remember_size'),
   appearance: (appearance: Appearance) => invoke<void>('set_appearance', { appearance }),
   preferences: (preferences: Preferences, period: Period) => invoke<void>('set_preferences', { preferences, period }),
   collection: () => invoke<CollectionStatus>('get_collection_status'),

@@ -3,12 +3,12 @@ use std::{
     thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 
-use crate::{model::Summary, settings::{Preferences, PreferencesStore, ToolSelection}, sources::Sources};
+use crate::{model::Summary, pricing::Pricing, settings::{Preferences, PreferencesStore, ToolSelection}, sources::Sources};
 use super::{QuotaCache, QuotaRefresh};
 
 const TOOLS: [&str; 2] = ["codex", "antigravity"];
 
-enum Signal { Usage([u64; 2]), CollectionActive(bool), TrayIdle, Settings, Stop }
+enum Signal { Usage([u64; 2]), Prices(Arc<Pricing>), CollectionActive(bool), TrayIdle, Settings, Stop }
 
 #[derive(Clone)]
 pub(crate) struct UsageSignal(Sender<Signal>);
@@ -29,6 +29,11 @@ impl UsageSignal
     pub fn tray_idle(&self)
     {
         let _ = self.0.send(Signal::TrayIdle);
+    }
+
+    pub fn prices_changed(&self, prices: Arc<Pricing>)
+    {
+        let _ = self.0.send(Signal::Prices(prices));
     }
 
     pub fn updated(&self, summary: &Summary)
@@ -97,13 +102,13 @@ impl Schedule
 impl Sampler
 {
     pub fn start(
-        cache: Arc<QuotaCache>, preferences: Arc<PreferencesStore>, changed: impl Fn() + Send + 'static,
+        cache: Arc<QuotaCache>, preferences: Arc<PreferencesStore>, prices: Arc<Pricing>, changed: impl Fn() + Send + 'static,
     ) -> std::io::Result<(Self, UsageSignal)>
     {
         let (signal, receiver) = mpsc::channel();
         let target = cache.clone();
         let worker = thread::Builder::new().name("quota-sampler".into()).spawn(move || {
-            run(receiver, &target, &preferences, Sources::discover(), changed);
+            run(receiver, &target, &preferences, Sources::discover(), prices, changed);
         })?;
         Ok((Self { signal: signal.clone(), cache, thread: Mutex::new(Some(worker)) }, UsageSignal(signal)))
     }
@@ -118,7 +123,10 @@ impl Sampler
     }
 }
 
-fn run(receiver: Receiver<Signal>, cache: &QuotaCache, store: &PreferencesStore, sources: Sources, changed: impl Fn())
+fn run(
+    receiver: Receiver<Signal>, cache: &QuotaCache, store: &PreferencesStore, sources: Sources,
+    mut prices: Arc<Pricing>, changed: impl Fn(),
+)
 {
     let mut schedule = Schedule::default();
     let mut active = false;
@@ -143,7 +151,7 @@ fn run(receiver: Receiver<Signal>, cache: &QuotaCache, store: &PreferencesStore,
                 let refresh = quota_tools.any().then(|| scope.spawn(|| cache.read(&sources, settings.quotas, QuotaRefresh::Startup)));
                 if tools.any()
                 {
-                    cache.sample_local(&sources, tools, "startup", false);
+                    cache.sample_local(&sources, tools, "startup", false, &prices);
                     changed();
                 }
                 if let Some(refresh) = refresh
@@ -156,7 +164,7 @@ fn run(receiver: Receiver<Signal>, cache: &QuotaCache, store: &PreferencesStore,
         }
         else if tools.any()
         {
-            cache.sample_local(&sources, tools, "background", active);
+            cache.sample_local(&sources, tools, "background", active, &prices);
             changed();
         }
         let now = Instant::now();
@@ -168,6 +176,13 @@ fn run(receiver: Receiver<Signal>, cache: &QuotaCache, store: &PreferencesStore,
         match signal
         {
             Ok(Signal::Usage(counts)) => schedule.update(store.get(), Some(counts)),
+            Ok(Signal::Prices(next)) =>
+            {
+                prices = next;
+                // A price change needs neither new usage nor a fresh quota reading.
+                cache.reprice(&prices);
+                changed();
+            }
             Ok(Signal::CollectionActive(value)) => active = value,
             Ok(Signal::TrayIdle) =>
             {
@@ -209,7 +224,8 @@ mod tests
 
         // No usage notification or panel request. The fixture isolates all provider calls.
         let published = std::cell::Cell::new(0);
-        run(receiver, &cache, &store, Sources::from_home(Some(root.clone())), || published.set(published.get() + 1));
+        run(receiver, &cache, &store, Sources::from_home(Some(root.clone())), Arc::new(Pricing::bundled()),
+            || published.set(published.get() + 1));
         // Startup and both idle checks publish even within the panel's interval.
         assert_eq!(published.get(), 3);
         assert!(cache.cached(settings.quotas.tools).unwrap().checked_at.is_some());

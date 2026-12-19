@@ -40,6 +40,11 @@
   let forecast = $derived(active && activeWindow?.resetsAt && activeWindow.resetsAt > now && tracked[active.metric.key.tool]
     ? activeWindow.forecast : null);
 
+  function modelLabel(name: string)
+  {
+    return name === 'unknown' ? local('Unknown model', '未知模型') : name;
+  }
+
   onMount(() => {
     const viewport = element?.closest('.viewport');
     viewport?.addEventListener('scroll', position, { passive: true });
@@ -293,6 +298,8 @@
   {@const metric = windowMetric(provider, window)}
   {@const resetting = resetState[JSON.stringify(metric.key)]}
   {@const weeklyBudget = weeklyBudgetLabel(window, now)}
+  {@const estimate = tracked[provider.tool] && window.resetsAt && window.resetsAt > now ? window.forecast : null}
+  {@const missing = estimate?.missingPriceModels ?? []}
   <div class="limits-window">
     <button class="limits-reading" type="button" aria-label={metric.label + ' · ' + metric.current}
       aria-haspopup="dialog" aria-expanded={activeKey === JSON.stringify(metric.key)}
@@ -323,6 +330,14 @@
           </button>
         {/if}
       </div>
+      {#if missing.length}
+        <small class="forecast-warning" title={missing.map(modelLabel).join(' · ')}>
+          {#if estimate?.totalUsd != null}{local('Partial estimate', '部分估算')} ·
+          {:else if estimate?.totalTokens != null}{local('No price estimate', '暂无估价')} · {/if}
+          {missing.length === 1 ? local(`Unpriced · ${modelLabel(missing[0])}`, `缺价 · ${modelLabel(missing[0])}`)
+            : local(`${missing.length} unpriced models`, `${missing.length} 个模型缺价`)}
+        </small>
+      {/if}
       {#if weeklyBudget}<small class="limits-budget">{weeklyBudget}</small>{/if}
       {#if resetting === 'failed'}<p class="forecast-reset-error" role="alert">{local('Reset failed. Try again.', '重置失败，请重试。')}</p>{/if}
     {/if}
@@ -395,9 +410,17 @@
         {forecast.basis === 'history' ? local('Recent history', '近期历史参考') :
           forecast.basis === 'current' ? local('Current cycle', '本期推算') : forecastLabel(activeWindow, tracked[active.metric.key.tool], now)}</small>
       {#if forecast.totalTokens != null}
-        <small>{forecast.modelMixRequests
+        <small>{forecast.modelMixRequests && forecast.missingPriceModels.length ? 'Token · ' : ''}{forecast.modelMixRequests
           ? local(`Model mix · last ${forecast.modelMixRequests} calls`, `按最近 ${forecast.modelMixRequests} 次调用的模型组合`)
           : local('Window average', '按窗口平均用量')}</small>
+      {/if}
+      {#if forecast.missingPriceModels.length}
+        <div class="forecast-warning">
+          {local('Unpriced models', '缺价模型')} · {forecast.missingPriceModels.map(modelLabel).join(' · ')}
+        </div>
+        <small>{forecast.totalTokens != null && forecast.totalUsd == null
+          ? local('No fully priced samples for a USD estimate.', '暂无可完整计价的有效样本，无法估算金额。')
+          : local('USD estimates include only fully priced requests.', '整窗和剩余金额仅按完整计价的请求估算。')}</small>
       {/if}
       {#if forecast.partial}<small>{local('Partial local records', '本机记录不完整')}</small>{/if}
       <small>{local('As of ', '截至 ')}{time(forecast.observedAt)}</small>

@@ -21,7 +21,7 @@ mod sources;
 mod sync;
 mod updates;
 
-use std::{fs, path::PathBuf, sync::{Arc, Mutex}, time::Instant};
+use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -49,15 +49,16 @@ const MIN_OPACITY: u8 = 65;
 const DEFAULT_FONT_SCALE: u8 = 100;
 const FONT_SCALES: [u8; 3] = [DEFAULT_FONT_SCALE, 110, 120];
 const DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(432.0, 880.0);
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(330.0, 370.0);
 
 #[derive(Default)]
 struct WindowMemory
 {
     view: Mutex<Value>,
     cached_activity: Mutex<Option<Activity>>,
-    size: Mutex<Option<LogicalSize<f64>>>,
+    displayed_size: Mutex<Option<PhysicalSize<u32>>>,
     backdrop: Mutex<Option<backdrop::Backdrop>>,
-    appearance: Mutex<Appearance>,
+    appearance: Mutex<SavedAppearance>,
     popover: Mutex<Popover>,
     quota_popup: Mutex<quota_popup::Popup>,
 }
@@ -75,6 +76,36 @@ impl Default for Appearance
     fn default() -> Self
     {
         Self { opacity: DEFAULT_OPACITY, font_scale: DEFAULT_FONT_SCALE }
+    }
+}
+
+// The settings panel edits only the style. Window dimensions come from the native client area.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedAppearance
+{
+    #[serde(flatten)]
+    style: Appearance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_size: Option<LogicalSize<f64>>,
+}
+
+impl SavedAppearance
+{
+    fn set_style(&mut self, root: &Path, style: Appearance) -> Result<(), String>
+    {
+        let next = Self { style, ..*self };
+        next.save(root)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn save(&self, root: &Path) -> Result<(), String>
+    {
+        let temporary = root.join("appearance.tmp");
+        let encoded = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+        fs::write(&temporary, encoded).and_then(|_| fs::rename(&temporary, root.join("appearance.json")))
+            .map_err(|_| "Could not save appearance.".to_string())
     }
 }
 
@@ -106,7 +137,7 @@ fn show_details(app: &AppHandle, anchor: Option<Rect>) -> tauri::Result<()>
     let memory = app.state::<WindowMemory>();
     memory.popover.lock().expect("popover").opening();
     let icon = anchor.or_else(|| app.tray_by_id("usage").and_then(|tray| tray.rect().ok().flatten()));
-    let preferred = memory.size.lock().expect("window size").unwrap_or(DEFAULT_SIZE);
+    let preferred = memory.appearance.lock().expect("appearance").window_size.unwrap_or(DEFAULT_SIZE);
     let placement = placement::for_tray(app, icon, preferred);
     let size = placement.as_ref().map_or(preferred, |target| target.logical_size);
     let engine = app.state::<Arc<Engine>>();
@@ -121,7 +152,7 @@ fn show_details(app: &AppHandle, anchor: Option<Rect>) -> tauri::Result<()>
         // DWM can paint the native title behind the transparent WebView2 header.
         .title("")
         .inner_size(size.width, size.height)
-        .min_inner_size(330.0_f64.min(size.width), 370.0_f64.min(size.height))
+        .min_inner_size(MIN_SIZE.width.min(size.width), MIN_SIZE.height.min(size.height))
         .decorations(false)
         .shadow(false)
         .skip_taskbar(true)
@@ -143,6 +174,9 @@ fn show_details(app: &AppHandle, anchor: Option<Rect>) -> tauri::Result<()>
     }
     let material = backdrop::apply(&window);
     *memory.backdrop.lock().expect("window material") = Some(material);
+    // A smaller monitor can clamp the opening size without changing the user's preference.
+    let displayed = window.inner_size().ok();
+    *memory.displayed_size.lock().expect("window size") = displayed;
     Ok(())
 }
 
@@ -177,17 +211,24 @@ fn open(app: &AppHandle, anchor: Option<Rect>)
     }
 }
 
-fn remember_size(app: &AppHandle)
+#[tauri::command]
+fn remember_size(app: AppHandle)
 {
-    if let Some(window) = app.get_webview_window(WINDOW)
+    let Some(window) = app.get_webview_window(WINDOW) else { return };
+    if window.is_minimized().unwrap_or(false) { return; }
+    let (Ok(scale), Ok(size)) = (window.scale_factor(), window.inner_size()) else { return };
+    let memory = app.state::<WindowMemory>();
+    let mut displayed = memory.displayed_size.lock().expect("window size");
+    if *displayed == Some(size) { return; }
+    let logical = size.to_logical::<f64>(scale);
+    if logical.width < MIN_SIZE.width || logical.height < MIN_SIZE.height { return; }
+
+    let mut stored = memory.appearance.lock().expect("appearance");
+    stored.window_size = Some(logical);
+    match stored.save(&app_data_root())
     {
-        if !window.is_minimized().unwrap_or(false)
-        {
-            if let (Ok(scale), Ok(size)) = (window.scale_factor(), window.inner_size())
-            {
-                *app.state::<WindowMemory>().size.lock().expect("window size") = Some(size.to_logical(scale));
-            }
-        }
+        Ok(()) => *displayed = Some(size),
+        Err(error) => app.state::<Arc<AppLog>>().write(format_args!("panel size save result=failed error={error}")),
     }
 }
 
@@ -201,7 +242,7 @@ fn close_details(app: &AppHandle) -> tauri::Result<()>
 {
     let Some(window) = app.get_webview_window(WINDOW) else { return Ok(()) };
     app.state::<WindowMemory>().popover.lock().expect("popover").closing();
-    remember_size(app);
+    remember_size(app.clone());
     quota_popup::destroy(app);
     window.destroy()
 }
@@ -244,7 +285,7 @@ fn get_view_state(
     json!({
         "view": memory.view.lock().expect("view state").clone(),
         "backdrop": memory.backdrop.lock().expect("window material").unwrap_or_default(),
-        "appearance": *memory.appearance.lock().expect("appearance"),
+        "appearance": memory.appearance.lock().expect("appearance").style,
         "preferences": preferences,
         "systemLanguage": Language::System.resolve(),
         "cachedActivity": *memory.cached_activity.lock().expect("cached activity"),
@@ -310,14 +351,18 @@ fn remember_view(memory: State<'_, WindowMemory>, view: Value)
     *memory.view.lock().expect("view state") = view;
 }
 
-fn decode_appearance(bytes: &[u8]) -> Appearance
+fn decode_appearance(bytes: &[u8]) -> SavedAppearance
 {
-    // Version 0.1.1 stored only a JSON number for opacity.
-    let mut stored = serde_json::from_slice::<Appearance>(bytes)
-        .or_else(|_| serde_json::from_slice::<u8>(bytes).map(|opacity| Appearance { opacity, ..Appearance::default() }))
-        .unwrap_or_default();
-    if !(MIN_OPACITY..=100).contains(&stored.opacity) { stored.opacity = DEFAULT_OPACITY; }
-    if !FONT_SCALES.contains(&stored.font_scale) { stored.font_scale = DEFAULT_FONT_SCALE; }
+    let mut stored = serde_json::from_slice::<SavedAppearance>(bytes).unwrap_or_else(|_| {
+        // Keep the style if dimensions are malformed. Version 0.1.1 stored only opacity.
+        let style = serde_json::from_slice::<Appearance>(bytes)
+            .or_else(|_| serde_json::from_slice::<u8>(bytes).map(|opacity| Appearance { opacity, ..Appearance::default() }))
+            .unwrap_or_default();
+        SavedAppearance { style, window_size: None }
+    });
+    if !(MIN_OPACITY..=100).contains(&stored.style.opacity) { stored.style.opacity = DEFAULT_OPACITY; }
+    if !FONT_SCALES.contains(&stored.style.font_scale) { stored.style.font_scale = DEFAULT_FONT_SCALE; }
+    stored.window_size = stored.window_size.filter(|size| size.width >= MIN_SIZE.width && size.height >= MIN_SIZE.height);
     stored
 }
 
@@ -329,13 +374,7 @@ fn set_appearance(memory: State<'_, WindowMemory>, appearance: Appearance) -> Re
     {
         return Err("Invalid appearance settings.".into());
     }
-    let root = app_data_root();
-    let temporary = root.join("appearance.tmp");
-    let encoded = serde_json::to_vec(&appearance).map_err(|error| error.to_string())?;
-    fs::write(&temporary, encoded).and_then(|_| fs::rename(&temporary, root.join("appearance.json")))
-        .map_err(|_| "Could not save appearance.".to_string())?;
-    *memory.appearance.lock().expect("appearance") = appearance;
-    Ok(())
+    memory.appearance.lock().expect("appearance").set_style(&app_data_root(), appearance)
 }
 
 #[tauri::command]
@@ -523,7 +562,7 @@ fn main()
         .manage(WindowMemory::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| open(app, None)))
         .invoke_handler(tauri::generate_handler![
-            details_ready, dismiss_window, get_view_state, remember_view, set_appearance, set_preferences, get_collection_status,
+            details_ready, dismiss_window, get_view_state, remember_view, remember_size, set_appearance, set_preferences, get_collection_status,
             get_summary, get_activity, get_quotas, get_codex_reset_forecast, open_codex_reset_forecast_page,
             record_banked_reset_panel, get_quota_history, reset_quota_forecast,
             quota_popup::set_quota_popup, quota_popup::report_quota_popup, list_sessions, get_session_detail, refresh,
@@ -598,12 +637,13 @@ fn main()
             app.manage(updates::Updates::new(app.handle(), &root));
             let chinese = preferences.get().language.resolve() == Language::Chinese;
             let handle = app.handle().clone();
+            let prices = Arc::new(pricing::Pricing::open(&root.join("tokscale"))?);
             let quotas = Arc::new(QuotaCache::new(&root, log.clone()));
             app.manage(Arc::new(CodexResetForecastCache::new()));
             let panel = handle.clone();
             let display_cache = quotas.clone();
             let display_preferences = preferences.clone();
-            let (sampler, usage_signal) = Sampler::start(quotas.clone(), preferences.clone(), move || {
+            let (sampler, usage_signal) = Sampler::start(quotas.clone(), preferences.clone(), prices.clone(), move || {
                 if let Some(sync) = panel.try_state::<Arc<sync::Sync>>() { sync.quota_changed(); }
                 if panel.get_webview_window(WINDOW).is_some()
                 {
@@ -615,7 +655,7 @@ fn main()
             })?;
             app.manage(quotas.clone());
             app.manage(sampler);
-            let engine = Engine::start(&root, scanner_path()?, preferences.clone(), usage_signal, log.clone(), move |period, revision, today| {
+            let engine = Engine::start(&root, scanner_path()?, prices, preferences.clone(), usage_signal, log.clone(), move |period, revision, today| {
                 if today.as_ref().is_some_and(|summary| !summary.refreshing && summary.failure.is_none() && summary.updated_at.is_some())
                 {
                     if let Some(sync) = handle.try_state::<Arc<sync::Sync>>() { sync.usage_changed(); }
@@ -729,6 +769,7 @@ fn main()
                 RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
                 RunEvent::ExitRequested { code: Some(code), .. } =>
                 {
+                    remember_size(app.clone());
                     app.state::<Arc<sync::Sync>>().shutdown();
                     app.state::<Arc<Engine>>().shutdown();
                     app.state::<Sampler>().shutdown();
@@ -748,9 +789,45 @@ mod tests
     fn migrates_the_old_opacity_and_reads_independent_text_scale()
     {
         let before = decode_appearance(b"72");
-        assert_eq!((before.opacity, before.font_scale), (72, 100));
+        assert_eq!((before.style.opacity, before.style.font_scale), (72, 100));
+        assert_eq!(before.window_size, None);
         let after = decode_appearance(br#"{"opacity":90,"fontScale":120}"#);
-        assert_eq!((after.opacity, after.font_scale), (90, 120));
+        assert_eq!((after.style.opacity, after.style.font_scale), (90, 120));
+        assert_eq!(after.window_size, None);
+    }
+
+    #[test]
+    fn appearance_round_trips_logical_size_across_style_changes_and_restart()
+    {
+        let root = std::env::temp_dir().join(format!("lite-appearance-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("appearance.json");
+        let mut saved = decode_appearance(br#"{"opacity":80,"fontScale":100}"#);
+        let physical = PhysicalSize::new(775_u32, 1082_u32);
+        saved.window_size = Some(physical.to_logical(1.5));
+        saved.save(&root).unwrap();
+        let mut loaded = decode_appearance(&fs::read(&file).unwrap());
+        assert_eq!((loaded.style.opacity, loaded.style.font_scale), (80, 100));
+        loaded.set_style(&root, Appearance { opacity: 95, font_scale: 110 }).unwrap();
+        let restored = decode_appearance(&fs::read(&file).unwrap());
+        assert_eq!((restored.style.opacity, restored.style.font_scale), (95, 110));
+        assert_eq!(restored.window_size.unwrap().to_physical::<u32>(1.5), physical);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_window_size_does_not_reset_the_style()
+    {
+        for bytes in [
+            r#"{"opacity":80,"fontScale":110,"windowSize":{"width":0,"height":0}}"#,
+            r#"{"opacity":80,"fontScale":110,"windowSize":{"width":540}}"#,
+        ]
+        {
+            let saved = decode_appearance(bytes.as_bytes());
+            assert_eq!((saved.style.opacity, saved.style.font_scale), (80, 110));
+            assert_eq!(saved.window_size, None);
+        }
     }
 
     #[test]

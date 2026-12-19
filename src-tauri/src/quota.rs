@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::{
     app_log::{timestamp, AppLog},
+    pricing::Pricing,
     quota_history::{HistoryPreview, QuotaHistory, QuotaKey, Reading, Sample, RETENTION_MS},
     settings::{QuotaSettings, ToolSelection},
     sources::Sources,
@@ -242,7 +243,22 @@ impl QuotaCache
         Ok(snapshot.for_tools(tools))
     }
 
-    fn sample_local(&self, sources: &Sources, tools: ToolSelection, trigger: &str, poll_antigravity: bool)
+    fn reprice(&self, prices: &Pricing)
+    {
+        let Some(history) = &self.history else { return };
+        let start = Instant::now();
+        match forecast::reprice(history, prices)
+        {
+            Ok(rows) =>
+            {
+                self.log.write(format_args!("pricing forecast result=updated rows={rows}"));
+                self.publish_samples(ToolSelection::default(), "pricing", vec![], start);
+            }
+            Err(_) => self.log.write(format_args!("pricing forecast result=failed")),
+        }
+    }
+
+    fn sample_local(&self, sources: &Sources, tools: ToolSelection, trigger: &str, poll_antigravity: bool, prices: &Pricing)
     {
         let start = Instant::now();
         self.log.write(format_args!("quota sample trigger={trigger} result=started codex={} antigravity={}",
@@ -275,7 +291,7 @@ impl QuotaCache
             {
                 self.log.reading(trigger, tool, "local_history", "started", None);
             }
-            match forecast::sync(history, sources, tool, now, &self.stopping)
+            match forecast::sync(history, sources, tool, now, &self.stopping, prices)
             {
                 Ok(Some(row)) =>
                 {

@@ -333,6 +333,13 @@ pub fn output_rate(tokens: u64, millis: u64) -> Option<f64>
     (tokens > 0 && millis > 0).then(|| tokens as f64 * 1000.0 / millis as f64)
 }
 
+// Check compound levels first so "extra-high" is never parsed as just "high".
+pub(crate) fn effort_suffix(model: &str) -> Option<&'static str>
+{
+    ["extra-low", "extra-high", "minimal", "low", "medium", "high", "xhigh", "max"].into_iter()
+        .find(|&level| model.strip_suffix(level).is_some_and(|prefix| prefix.ends_with('-')))
+}
+
 pub fn reasoning_effort(value: &str) -> Option<String>
 {
     let value = value.trim();

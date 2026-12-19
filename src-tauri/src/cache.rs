@@ -166,6 +166,15 @@ impl Cache
         replace_rows(&mut connection, period, range_key, updated_at, report, price)
     }
 
+    pub(crate) fn cached_periods(&self) -> rusqlite::Result<Vec<Period>>
+    {
+        let db = self.connect(true)?;
+        let mut query = db.prepare("SELECT period FROM snapshots")?;
+        let keys = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok([Period::Month, Period::Week, Period::Last7, Period::Last30, Period::AllTime]
+            .into_iter().filter(|p| keys.iter().any(|key| key == p.key())).collect())
+    }
+
     pub fn summary(&self, period: Period, range_key: &str) -> rusqlite::Result<Summary>
     {
         let mut connection = self.connect(true)?;

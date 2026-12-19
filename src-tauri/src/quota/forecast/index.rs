@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::{
-    detail::{read_metered, MeteredFile}, pricing::Pricing,
+    detail::{read_metered, MeteredFile}, model::TokenCounts, pricing::Pricing,
     quota_history::{store_profile, store_samples, RETENTION_MS}, sources::Sources,
 };
 use super::super::{account_tag, parse_codex};
@@ -24,6 +24,12 @@ pub(super) const SCHEMA: &str = "
         PRIMARY KEY(tool,path,event)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS forecast_requests_time ON forecast_requests(tool,at);
+    CREATE TABLE IF NOT EXISTS forecast_request_counts (
+        tool TEXT NOT NULL, event TEXT NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL,
+        input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER, reasoning INTEGER,
+        PRIMARY KEY(tool,event,at,model)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS forecast_pricing (id INTEGER PRIMARY KEY, revision BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS forecast_request_tiers (
         tool TEXT NOT NULL, path TEXT NOT NULL, event TEXT NOT NULL, at INTEGER NOT NULL, tier TEXT NOT NULL,
         PRIMARY KEY(tool,path,event)
@@ -83,9 +89,8 @@ fn files(root: &Path, tool: &str, cutoff: i64, depth: usize, output: &mut Vec<So
         let modified = (time.max(wal_time) / 1_000_000) as i64;
         if modified >= cutoff
         {
-            // Refresh older Codex request rows once to exclude copied subagent history.
-            let version = if tool == "codex" { "tier2/" } else { "" };
-            output.push(SourceFile { path, stamp: format!("{version}{time}/{size}/{wal_time}/{wal_size}"), modified });
+            // Backfill per-category counts once for caches which only recorded total tokens.
+            output.push(SourceFile { path, stamp: format!("counts1/{time}/{size}/{wal_time}/{wal_size}"), modified });
         }
     }
     Ok(())
@@ -106,6 +111,8 @@ fn store_requests(db: &Connection, tool: &str, path: &Path, file: MeteredFile, p
     db.execute("DELETE FROM forecast_requests WHERE tool=?1 AND path=?2", params![tool, source])?;
     db.execute("DELETE FROM forecast_request_tiers WHERE tool=?1 AND path=?2", params![tool, source])?;
     let mut insert = db.prepare_cached("INSERT OR IGNORE INTO forecast_requests VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?;
+    let mut counts = db.prepare_cached("INSERT OR REPLACE INTO forecast_request_counts
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
     let mut tiers = db.prepare_cached("INSERT OR IGNORE INTO forecast_request_tiers VALUES (?1,?2,?3,?4,?5)")?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let session = name.split(".jsonl").next().unwrap_or(&name);
@@ -124,14 +131,48 @@ fn store_requests(db: &Connection, tool: &str, path: &Path, file: MeteredFile, p
             }
         };
         let model = request.model.unwrap_or_default();
-        let (usd, missing) = prices.request_cost(price_provider(tool, &model), &model, request.counts);
-        insert.execute(params![tool, source, event, request.at, model, request.counts.total(), usd, missing])?;
+        let tokens = request.counts;
+        let (usd, missing) = prices.request_cost(price_provider(tool, &model), &model, tokens);
+        insert.execute(params![tool, source, event, request.at, model, tokens.total(), usd, missing])?;
+        counts.execute(params![tool, event, request.at, model, tokens.input, tokens.output, tokens.cache_read,
+            tokens.cache_write, tokens.reasoning])?;
         if let Some(tier) = request.service_tier
         {
             tiers.execute(params![tool, source, event, request.at, tier])?;
         }
     }
+    // Moving a rollout to the archive leaves a cached copy at the old path until expiry.
+    // Keep both copies priced alike regardless of which path wins deduplication.
+    db.execute("UPDATE forecast_requests AS old SET usd=fresh.usd,missing=fresh.missing
+        FROM forecast_requests AS fresh
+        WHERE fresh.tool=?1 AND fresh.path=?2 AND old.tool=fresh.tool AND old.at=fresh.at
+          AND old.event=fresh.event AND old.model=fresh.model AND old.tokens=fresh.tokens
+          AND old.path<>fresh.path AND (old.usd IS NOT fresh.usd OR old.missing<>fresh.missing)",
+        params![tool, source])?;
     Ok(())
+}
+
+pub(super) fn reprice(db: &Connection, prices: &Pricing) -> rusqlite::Result<usize>
+{
+    if db.prepare("SELECT 1 FROM forecast_pricing WHERE id=1 AND revision=?1")?.exists([&prices.revision])? { return Ok(0); }
+    // One breakdown per response also covers cached copies at old archive paths.
+    let mut select = db.prepare("SELECT tool,event,at,model,input,output,cache_read,cache_write,reasoning
+        FROM forecast_request_counts")?;
+    let mut update = db.prepare("UPDATE forecast_requests SET usd=?1,missing=?2
+        WHERE tool=?3 AND at=?4 AND event=?5 AND model=?6 AND tokens=?7 AND (usd IS NOT ?1 OR missing<>?2)")?;
+    let mut rows = select.query([])?;
+    let mut changed = 0;
+    while let Some(row) = rows.next()?
+    {
+        let tool: String = row.get(0)?;
+        let model: String = row.get(3)?;
+        let counts = TokenCounts { input: row.get(4)?, output: row.get(5)?, cache_read: row.get(6)?,
+            cache_write: row.get(7)?, reasoning: row.get(8)? };
+        let (usd, missing) = prices.request_cost(price_provider(&tool, &model), &model, counts);
+        changed += update.execute(params![usd, missing, tool, row.get::<_, i64>(2)?, row.get::<_, String>(1)?, model, counts.total()])?;
+    }
+    db.execute("INSERT OR REPLACE INTO forecast_pricing VALUES (1,?1)", [&prices.revision])?;
+    Ok(changed)
 }
 
 // Read only the optional public account identifier. Older rollouts often omit it.
@@ -159,7 +200,8 @@ pub(super) fn sync(
         let previous: Option<(String, i64)> = db.prepare_cached(
             "SELECT stamp,COALESCE(gap_start,modified) FROM forecast_files WHERE tool=?1 AND path=?2")?
             .query_row(params![tool, path], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-        if previous.as_ref().is_some_and(|(stamp, _)| *stamp == file.stamp) { continue; }
+        let mut stamp = file.stamp;
+        if previous.as_ref().is_some_and(|(prior, _)| *prior == stamp) { continue; }
         let mut samples = Vec::new();
         let mut subscription = false;
         let mut other_limit = false;
@@ -179,7 +221,6 @@ pub(super) fn sync(
         });
         // Parsing runs outside the write transaction. A failed reread retains the previous requests.
         let tx = db.transaction()?;
-        let mut stamp = file.stamp;
         let gap = match result
         {
             Ok(mut metered) =>
@@ -216,9 +257,11 @@ pub(super) fn sync(
         if let Some(account) = current_codex_account(sources) { store_profile(&tx, tool, now, None, Some(&account))?; }
     }
     tx.execute("DELETE FROM forecast_requests WHERE tool=?1 AND at<?2", params![tool, cutoff])?;
+    tx.execute("DELETE FROM forecast_request_counts WHERE tool=?1 AND at<?2", params![tool, cutoff])?;
     tx.execute("DELETE FROM forecast_request_tiers WHERE tool=?1 AND at<?2", params![tool, cutoff])?;
     tx.execute("DELETE FROM forecast_files WHERE tool=?1 AND modified<?2", params![tool, cutoff])?;
     tx.execute("INSERT OR REPLACE INTO forecast_scans VALUES (?1,?2)", params![tool, now])?;
+    reprice(&tx, prices)?;
     tx.commit()?;
     Ok(())
 }

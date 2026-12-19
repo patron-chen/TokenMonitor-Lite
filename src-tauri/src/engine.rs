@@ -24,6 +24,7 @@ use crate::{
     sync::data::{self, DailyModels, Sessions, UsageSnapshot, SESSION_LIMIT},
 };
 
+mod prices;
 mod schedule;
 use schedule::Schedule;
 pub(crate) use schedule::Interaction;
@@ -42,6 +43,7 @@ struct Progress
 enum Signal
 {
     Scan(Period),
+    Prices(Option<Arc<Pricing>>),
     Activity(bool, mpsc::Sender<Result<Activity, String>>),
     Sync(SyncScan),
     Wake,
@@ -53,6 +55,7 @@ enum Signal
 enum Job
 {
     Scan(Period),
+    Prices(Option<Arc<Pricing>>),
     Activity(bool, mpsc::Sender<Result<Activity, String>>),
     Sync(SyncScan),
 }
@@ -97,13 +100,12 @@ pub struct Engine
 impl Engine
 {
     pub fn start(
-        root: &Path, scanner: PathBuf, preferences: Arc<PreferencesStore>, samples: UsageSignal, log: Arc<AppLog>,
+        root: &Path, scanner: PathBuf, prices: Arc<Pricing>, preferences: Arc<PreferencesStore>, samples: UsageSignal, log: Arc<AppLog>,
         changed: impl Fn(Period, u64, Option<Summary>) + Send + 'static,
     ) -> Result<Self, Box<dyn std::error::Error>>
     {
         fs::create_dir_all(root)?;
         let config = root.join("tokscale");
-        Pricing::seed(&config)?;
         let cache = Cache::new(root.join("usage-v1.sqlite"))?;
         let sources = Sources::discover();
         let (signals, receiver) = mpsc::channel();
@@ -113,12 +115,12 @@ impl Engine
         let sync_live = Arc::new(AtomicBool::new(false));
         let tray = Arc::new(Mutex::new(None));
         let worker = Worker {
-            cache: cache.clone(), sources: sources.clone(), config, scanner,
+            cache: cache.clone(), sources: sources.clone(), config, scanner, prices,
             preferences: preferences.clone(), watching: watching.clone(), sync_live: sync_live.clone(),
             signals: signals.clone(), receiver, progress: progress.clone(), stopped: stopped.clone(), changed,
             tray: tray.clone(), samples, log,
         };
-        let worker = thread::Builder::new().name("usage-scan".into()).spawn(move || worker.run())?;
+        let worker = thread::Builder::new().name("usage-scan".into()).spawn(move || thread::scope(|scope| worker.run(scope)))?;
         let engine = Self { cache, sources, preferences, signals, tray, progress, watching, sync_live, stopped, worker: Mutex::new(Some(worker)) };
         engine.refresh(Period::Today);
         Ok(engine)
@@ -322,6 +324,7 @@ struct Worker<F>
     sources: Sources,
     config: PathBuf,
     scanner: PathBuf,
+    prices: Arc<Pricing>,
     preferences: Arc<PreferencesStore>,
     watching: Arc<AtomicBool>,
     sync_live: Arc<AtomicBool>,
@@ -336,7 +339,7 @@ struct Worker<F>
 
 impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
 {
-    fn run(self)
+    fn run<'scope>(mut self, scope: &'scope thread::Scope<'scope, '_>)
     {
         let writes = Arc::new(Mutex::new(None));
         let mut settings = self.preferences.get().collection;
@@ -346,6 +349,11 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
         let mut watches = HashMap::new();
         let mut sync_needed = true;
         let mut work = Work::new();
+        if self.prices.cache_upgraded
+        {
+            self.refresh_priced_periods(&mut work);
+        }
+        let mut price_check = Some(Instant::now() + self.prices.next_check(Utc::now().timestamp() as u64));
         let mut period_key = current_span(Period::Today).key();
         let mut revision = 0;
         self.publish(Period::Today, revision);
@@ -382,6 +390,17 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
                 work.invalidate();
             }
             let now = Instant::now();
+            if price_check.is_some_and(|due| due <= now)
+            {
+                price_check = None;
+                let (scanner, staging) = (self.scanner.clone(), self.config.join("refresh"));
+                let (send, stopped) = (self.signals.clone(), self.stopped.clone());
+                self.log.write(format_args!("pricing refresh result=started"));
+                scope.spawn(move || {
+                    let next = prices::download(&scanner, &staging, &stopped);
+                    let _ = send.send(Signal::Prices(next.map(Arc::new)));
+                });
+            }
             let pending = *writes.lock().expect("watch timing");
             let watch_due = work.watch_deadline(pending, self.sync_live.load(Ordering::Relaxed));
             if watch_due.is_some_and(|when| when <= now) { work.scan(Period::Today); }
@@ -401,6 +420,13 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
                 let period = match job
                 {
                     Job::Scan(period) => period,
+                    Job::Prices(next) =>
+                    {
+                        // Commit between scans so one report always sees a single price list.
+                        let delay = self.apply_prices(next, &mut work);
+                        price_check = Some(Instant::now() + delay);
+                        continue;
+                    }
                     Job::Activity(force, reply) =>
                     {
                         let _ = reply.send(self.scan_activity(force, settings.tools));
@@ -445,7 +471,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
             let now = Utc::now();
             let until_midnight = (next_midnight(now, today.zone) - now).to_std().unwrap_or(Duration::ZERO);
             let idle_due = work.schedule.idle_deadline().filter(|_| settings.tools.any() || preferences.quotas.tools.any());
-            let until_signal = watch_due.into_iter().chain(idle_due).min()
+            let until_signal = watch_due.into_iter().chain(idle_due).chain(price_check).min()
                 .map(|due| due.saturating_duration_since(Instant::now()))
                 .unwrap_or(until_midnight).min(until_midnight);
             if let Ok(signal) = self.wait(until_signal, work.schedule.hovered)
@@ -508,8 +534,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
         }
         else { Report { entries: vec![], sessions: vec![] } };
         detail::prepare_sessions(&self.sources, &mut report.sessions, true);
-        let prices = Pricing::load();
-        self.cache.replace(period, &tools.scope(span.key()), Utc::now().timestamp_millis(), report, |entry| prices.cost(entry))
+        self.cache.replace(period, &tools.scope(span.key()), Utc::now().timestamp_millis(), report, |entry| self.prices.cost(entry))
             .map_err(|_| "Could not update the local usage cache.".into())
     }
 
@@ -583,19 +608,19 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
         })?;
         if result.schema_version != 1 { return Err("Unsupported scanner window report.".into()); }
         let mut windows = result.windows;
-        let prices = Pricing::load();
+        let prices = &self.prices;
         let mut window = |name: &str| windows.remove(name).ok_or_else(|| "Incomplete scanner window report.".to_string());
-        snapshot.total = data::models(&window("total")?, &prices);
+        snapshot.total = data::models(&window("total")?, prices);
         for date in dates
         {
             let report = window(&format!("d{date}"))?;
-            snapshot.days.push(DailyModels { date, rows: data::models(&report, &prices) });
+            snapshot.days.push(DailyModels { date, rows: data::models(&report, prices) });
             if date == day
             {
-                snapshot.today_sessions = self.sync_sessions(report, Period::Today, &prices, request.titles)?;
+                snapshot.today_sessions = self.sync_sessions(report, Period::Today, prices, request.titles)?;
             }
         }
-        snapshot.month_sessions = self.sync_sessions(window("month")?, Period::Month, &prices, request.titles)?;
+        snapshot.month_sessions = self.sync_sessions(window("month")?, Period::Month, prices, request.titles)?;
         snapshot.activity = self.scan_activity(request.history, tools).ok()
             .filter(|series| series.today == day.to_string()).map(|series| series.days);
         Ok(snapshot)
@@ -666,6 +691,7 @@ impl Work
             Signal::Wake => (),
             Signal::Resume => self.invalidate(),
             Signal::Scan(period) => self.scan(period),
+            Signal::Prices(next) => self.jobs.push_front(Job::Prices(next)),
             Signal::Activity(force, reply) => self.jobs.push_back(Job::Activity(force, reply)),
             Signal::Sync(request) => self.jobs.push_back(Job::Sync(request)),
             Signal::Interaction(event) =>

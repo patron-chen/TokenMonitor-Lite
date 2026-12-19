@@ -13,7 +13,7 @@ Token Monitor Lite 受 Token Monitor 启发，是按个人的 Windows 本机用�
 3. 右上用 `DAY`、中间页签和 `TOTAL` 切换统计周期。在「设置 → 采集 → 统计范围」选择本周、近 7 天或近 30 天（默认），中间页签对应 `WEEK`、`7D` 或 `30D`。本周按系统的周首日计算，近 7 天和近 30 天均包含今天。会话支持 `DAY`、`MONTH` 和 `TOTAL`。
 4. 左下点击当前视图依次切换主页、额度、工具、模型、会话，箭头直接选页。首页额度区任意位置可进入额度页，点工具名可定位到对应工具。工具页展示 Token 用量，工具、模型和提示摘要均可展开。会话支持按工具筛选、搜索和翻页，全页 Token 用 K／M／B 简写。
 
-窗口较矮时，可用滚轮或触控板滚动内容。
+拖动详情窗口边缘调整大小后，Lite 会把宽高和外观设置一起保存到本机的 `appearance.json`。重启后按上次调整的尺寸打开，并根据当前显示器的缩放比例和可用空间适配。窗口较矮时，可用滚轮或触控板滚动内容。
 
 工具和模型的展开行按输入总量计算缓存命中与未命中的比例。缓存写入计入未命中，推理计入输出。
 
@@ -29,7 +29,15 @@ Antigravity 从执行配置的模型变体读取思考等级，会话摘要显�
 
 逐轮计时可读取本机 CC Switch 数据库中与响应 ID 对应的路由记录。路由速率取首字到结束，输出至少 100 Token 才显示。思考未外露且有推理计数时，速率注明近似。日志估算以 `≈` 标记，速率含首字等待，输出至少 200 Token 才显示。Antigravity 使用 SQLite 记录的首字等待与后续输出耗时。Codex 需要新版日志的输出项开始时间，开头直接调用工具时省略首字估算。
 
-费用是 API 价格估算。部分模型或 Token 项缺价时显示已计价小计，全部缺价时显示暂无估价。价格快照取自 2026-11-20（北京时间）的 [LiteLLM 模型价表](https://github.com/BerriAI/litellm/blob/3e00b708d12ebddfaff33e046d3cc647d3c1f012/model_prices_and_context_window.json)。
+费用是 API 价格估算。部分模型或 Token 项缺价时显示已计价小计，全部缺价时显示暂无估价。Lite 和 Tokscale 共用数据目录下的 `tokscale/cache/pricing-litellm.json`。启动时先读取本机缓存，缓存缺失或损坏时使用 [内置价表](https://github.com/BerriAI/litellm/blob/0862d514db51561b85e7dd9b0764c3d407c35d3a/model_prices_and_context_window.json)（2026-12-19，含 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)）。
+
+首次使用或距上次成功更新满 24 小时，Lite 在后台运行 [`tokscale pricing refresh`](https://github.com/junhoyeo/tokscale/blob/main/docs/offline.md)。Tokscale 会下载 LiteLLM、OpenRouter 和 models.dev 目录，Lite 只启用通过校验的 LiteLLM 价表。更新失败时继续使用原价表，运行期间 1 小时后重试。日常用量扫描仍以离线方式运行。价表只更新下载时间时不会触发重算。
+
+Codex 和 Antigravity 的用量统计、额度预测共用一套模型别名规则。Lite 优先使用完整型号的报价，再在同一供应商内识别版本写法、发布日期、发布标记和推理档位。例如 `gpt-6.3-astra-xhigh` 可匹配 `gpt-6.3-astra`，`claude-opus-4.6-thinking` 可匹配 `claude-opus-4-6`，`gemini-4-helium` 可匹配 `gemini-4-helium-eap`。也支持 `-control`、`-tiered` 和 `gemini-3.8-flash-n` 这类 Flash 单字母实验后缀。
+
+Lite 保留型号、版本和参数规模的区别，例如不会用普通 Codex 的价格估算 Codex Max 或 Spark。别名对应多种报价、没有同型号报价或缺少用到的 Token 单价时，仍标记为缺价。价表或匹配规则更新后会自动重算缓存金额，无需重置预测。
+
+Antigravity 的 `gemini-4-neon-control` 和 `gemini-4-hydrogen-tiered-high` 缺少独立报价时，分别按 [Gemini Neon 和 Hydrogen 的公开基础价](https://aistudio.google.com/docs/pricing) 估算。
 
 从现存的工具日志重算。Codex 的原生日志目录包括 `sessions` 和 `archived_sessions`。Antigravity 读取 CLI、IDE 的会话数据库，包含 `.gemini/antigravity-ide` 和 `.gemini/antigravity-backup` 下的原生 SQLite。打开 Antigravity 后，发起模型请求才会产生当日 Token。旧 `.pb` 来源暂不可读，旧 Token Monitor 归档继续在 Electron 版查看。Lite 使用自己的 `%LOCALAPPDATA%\TokenMonitorLite` 数据目录，提示摘要按需从源记录读取。
 
@@ -37,7 +45,7 @@ Antigravity 从执行配置的模型变体读取思考等级，会话摘要显�
 
 Codex 和 Antigravity 的 5 小时、每周窗口在重置时间下显示预计整窗的 Token 和 API 等值美元。悬停、点击或键盘聚焦圆形 `!`，可看预计剩余、本周期本机已用和估算依据。每周额度开始消耗后，按剩余比例与距重置天数显示日均可用额度。距重置不足 24 小时时，显示重置前可用的百分比。周预算只需额度读数，采样期间也可查看。
 
-启用该工具的用量采集和额度读取后，Lite 启动时取基线，之后随用量变化补采，按额度刷新间隔合并。托盘空闲期间，待补采的额度随用量检查一起处理。首次在后台从近 15 天的可读日志补建逐次用量，之后只重读变化的会话。
+启用该工具的用量采集和额度读取后，Lite 启动时取基线，之后随用量变化补采，按额度刷新间隔合并。托盘空闲期间，待补采的额度随用量检查一起处理。首次启动或从旧版升级时，Lite 在后台从近 15 天的可读日志补建每次请求的 Token 分项。单价变化时按缓存分项重算金额，更新额度预测，并重新扫描已缓存的用量周期。额度历史和预测重置时间均保留。
 
 预测按账号、套餐、额度组和窗口分别计算。起步时使用窗口平均，例如本机 200K 个计入额度的 Token 对应下降 10 个百分点，预测满额容量为 2M Token。本期有效扣减累计达到 5 个百分点后采用本期数据，此前可使用近 15 天的历史参考。样本不足时仍可查看已用量。
 
@@ -45,7 +53,9 @@ Codex 和 Antigravity 的 5 小时、每周窗口在重置时间下显示预计�
 
 Codex 日志明确记录速度档位时，Lite 使用 OpenAI 公布的同模型订阅倍率，例如 GPT-6.2 Astra 和 Sol 的 Fast 为 2 倍、Ultrafast 为 6 倍。未记录档位的请求按自身观测校准。免费自动审批检查计入本机已用 Token，预测容量只统计消耗额度的调用。[OpenAI 订阅额度与速度倍率](https://learn.chatgpt.com/docs/pricing#speed-multipliers) · [Codex 自动审批说明](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
 
-Antigravity 按服务返回的模型组分别校准 5 小时与每周额度。同一周期内读数回跳时，将受影响区间的净扣减与整段已记录的请求配对。Google 说明同组模型共享两种窗口，基础额度取决于工作量和可用容量。预测金额统一按内置 API 基础价表折算。缺价时只显示 Token 和已计价小计。[Google 模型额度分组](https://antigravity.google/docs/cli/commands/usage) · [Google 基础额度说明](https://antigravity.google/docs/plans)
+Antigravity 按服务返回的模型组分别校准 5 小时与每周额度。同一周期内读数回跳时，将受影响区间的净扣减与整段已记录的请求配对。Google 说明同组模型共享两种窗口，基础额度取决于工作量和可用容量。[Google 模型额度分组](https://antigravity.google/docs/cli/commands/usage) · [Google 基础额度说明](https://antigravity.google/docs/plans)
+
+Codex 和 Antigravity 的整窗和剩余金额均按共享价表的 API 基础价折算。部分模型缺价时，Token 预测仍包含所有消耗额度的请求，金额只按完整计价的请求小计和实际额度降幅推算，标为「部分估算」。例如额度下降 10 个百分点，完整计价的请求合计 2 美元，整窗估算为 20 美元，缺价请求的费用不在其中。最近的模型组合全部缺价时，金额沿用窗口平均估算。若有效样本全部缺价，显示「暂无估价」。悬停或点击预测旁的 `!` 可查看缺价模型列表。价表补齐并重算后，提示自动消失。
 
 点击预测旁的「重置」，可让对应工具、模型组的单个窗口重新采样。本周期已用 Token、估价和额度历史均保留。从重置后的首次有效额度读数开始，累计有效扣减达到 5 个百分点即可重新显示预测。重启 Lite 后仍按这个起点计算。
 
@@ -64,6 +74,8 @@ Windows 快捷方式的「目标」可参照下例填写，将路径换成实际
 ```
 
 启动参数和环境变量均未配置代理时，先读取当前 Windows 用户的代理设置（含 PAC），再回落到 WinHTTP 默认配置。HTTP 代理由 WinHTTP 使用，HTTPS、SOCKS5 或带凭据的代理使用系统 `curl.exe`。`socks5h://` 由代理解析域名。`socks5://` 使用本机 DNS，连接失败且未收到 HTTP 响应时，再用同一代理解析。
+
+价表刷新由 Tokscale 子进程负责，优先使用 Lite 代理设置，其次使用启动参数和环境代理。当前 Tokscale 不支持 SOCKS5。对无凭据的本机回环 SOCKS5 代理，刷新进程会尝试通过同一端口使用 HTTP CONNECT。仅支持 SOCKS5 的端口无法更新价表，Lite 会继续使用本地价格。可在日志里查看 `pricing refresh` 和 `pricing forecast`。
 
 Lite 日志位于 `%LOCALAPPDATA%\TokenMonitorLite\logs\token-monitor-lite.log`。设置了 `TOKEN_MONITOR_LITE_DATA_DIR` 时，日志在该目录的 `logs` 下。日志使用 UTC，启动时接着写。文件超过 10 MiB（10,485,760 字节）后，下次写入前将原文件归档到同目录，例如 `token-monitor-lite-20261121-113104-252763900Z.log`，再写入新的 `token-monitor-lite.log`。
 

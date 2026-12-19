@@ -72,6 +72,7 @@
   let listRequest = 0;
   let detailRequest = 0;
   let rememberTimer: ReturnType<typeof setTimeout> | undefined;
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let holdTimer: ReturnType<typeof setTimeout> | undefined;
@@ -235,7 +236,7 @@
       unsubscribeForecast?.();
       unsubscribeSync?.();
       clearInterval(displayClock);
-      [rememberTimer, searchTimer, hoverTimer, holdTimer].forEach(clearTimeout);
+      [rememberTimer, resizeTimer, searchTimer, hoverTimer, holdTimer].forEach(clearTimeout);
     };
   });
 
@@ -569,6 +570,15 @@
     appearanceError = false;
     try { await backend.appearance($state.snapshot(appearance)); }
     catch { appearanceError = true; }
+  }
+
+  function panelResized()
+  {
+    updateFilterOverflow();
+    fitTotalNumber();
+    // Save once after dragging. The native close handler also flushes the final size.
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => void backend.rememberSize().catch(() => {}), 300);
   }
 
   function fitTotalNumber()
@@ -995,7 +1005,7 @@
   }
 </script>
 
-<svelte:window onclick={outside} onkeydown={escape} onresize={() => { updateFilterOverflow(); fitTotalNumber(); }} />
+<svelte:window onclick={outside} onkeydown={escape} onresize={panelResized} />
 
 <main class="shell" class:settings-open={settingsOpen} data-backdrop={backdrop} style:--surface-opacity={appearance.opacity / 100}>
   <header class="titlebar" data-tauri-drag-region>

@@ -26,6 +26,7 @@ pub(super) struct Forecast
     used_tokens: Option<u64>,
     used_usd: Option<f64>,
     missing_price: bool,
+    missing_price_models: Vec<String>,
     partial: bool,
     total_tokens: Option<u64>,
     total_usd: Option<f64>,
@@ -56,6 +57,7 @@ impl Amount
 struct Ledger
 {
     groups: HashMap<String, Vec<Request>>,
+    models: Models,
     gaps: Vec<(i64, i64)>,
     since: i64,
     through: i64,
@@ -103,7 +105,6 @@ impl Ledger
         let mut ledger = Self { since, through, ..Self::default() };
         let groups: Vec<_> = provider.windows.iter().map(|window| window.group.clone()).collect();
         let mut seen = HashSet::new();
-        let mut models = Models::default();
         let mut query = db.prepare("SELECT r.event,r.at,r.model,r.tokens,r.usd,r.missing,t.tier FROM forecast_requests r
             LEFT JOIN forecast_request_tiers t USING(tool,path,event)
             WHERE r.tool=?1 AND r.at BETWEEN ?2 AND ?3 ORDER BY r.at,t.tier IS NULL,r.path,r.event")?;
@@ -116,7 +117,7 @@ impl Ledger
             if let Some(group) = model_group(tool, &model, &groups)
             {
                 let tier: Option<String> = row.get(6)?;
-                let (model, speed_factor) = models.identify(tool, &model, tier.as_deref());
+                let (model, speed_factor) = ledger.models.identify(tool, &model, tier.as_deref());
                 let amount = Amount { tokens: row.get(3)?, usd: row.get(4)?, missing: row.get(5)? };
                 ledger.groups.entry(group.to_owned()).or_default().push(Request { at, amount, model, speed_factor });
             }
@@ -293,6 +294,7 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
     let mut current = Calibration::default();
     let mut historical = Calibration::default();
     let mut validation = Validation::default();
+    let mut missing_models = HashSet::new();
     // A manual reset starts a new calibration at the next observed reading, even across cycles.
     // Cycle usage still includes all locally recorded requests since the actual quota reset.
     let calibration_start = window.forecast_reset_at.unwrap_or(ledger.since).max(ledger.since);
@@ -300,7 +302,8 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
     for sample in calibration_samples(readings, ledger, &window.group, duration, start, tool == "antigravity")
     {
         let drop = sample.drop();
-        let work = Workload::from_requests(ledger.events(&window.group, sample.first, sample.last.at).iter());
+        let requests = ledger.events(&window.group, sample.first, sample.last.at);
+        let work = Workload::from_requests(requests.iter());
         if work.calls == 0 { continue; }
         if sample.last.reset_at.is_some_and(|reset| same_reset(reset, end)) && sample.first >= start
         {
@@ -311,19 +314,30 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
         {
             validation.compare(&work, drop, &historical, &Calibration::default());
             historical.observe(&work, drop);
+            if work.amount.missing
+            {
+                missing_models.extend(requests.iter().filter(|r| r.billable() && !r.priced()).map(|r| r.model));
+            }
         }
     }
+    let calibration = if current.points + 1e-9 >= MIN_POINTS { Some(("current", &current)) }
+        else if historical.points + 1e-9 >= MIN_POINTS { Some(("history", &historical)) } else { None };
+    // Only carry historical warnings while the forecast actually uses those samples.
+    if !matches!(calibration, Some(("history", _))) { missing_models.clear(); }
     let through = ledger.through.min(now);
     let cycle_start = start.max(ledger.since);
     let events = ledger.events(&window.group, cycle_start, through);
     let mut used = Amount::default();
-    for event in events { used.add(event.amount); }
+    for event in events
+    {
+        used.add(event.amount);
+        if event.at >= calibration_start && event.billable() && !event.priced() { missing_models.insert(event.model); }
+    }
     let gap = ledger.has_gap(cycle_start, through);
-    let calibration = if current.points + 1e-9 >= MIN_POINTS { Some(("current", &current)) }
-        else if historical.points + 1e-9 >= MIN_POINTS { Some(("history", &historical)) } else { None };
     let mut result = Forecast {
         basis: "insufficient", observed_at: through, used_tokens: (through >= start).then_some(used.tokens),
         used_usd: used.usd.or_else(|| (!used.missing && through >= start).then_some(0.0)), missing_price: used.missing,
+        missing_price_models: ledger.models.names(&missing_models),
         partial: gap || ledger.since > start, total_tokens: None, total_usd: None,
         remaining_tokens: None, remaining_usd: None, model_mix_requests: None,
     };
@@ -334,12 +348,9 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
     result.basis = basis;
     result.total_tokens = Some((calibration.amount.tokens as f64 * factor).round() as u64);
     result.remaining_tokens = Some((calibration.amount.tokens as f64 * remaining_factor).round() as u64);
-    let missing_price = events.iter().any(|r| r.at >= calibration_start && r.billable() && r.amount.missing);
-    if !missing_price && !calibration.amount.missing
-    {
-        result.total_usd = calibration.amount.usd.map(|usd| usd * factor);
-        result.remaining_usd = calibration.amount.usd.map(|usd| usd * remaining_factor);
-    }
+    // The provider reports one shared drop. Project only the priced share of that observed usage.
+    result.total_usd = calibration.amount.usd.map(|usd| usd * factor);
+    result.remaining_usd = calibration.amount.usd.map(|usd| usd * remaining_factor);
     if !validation.accepted() { return Some(result); }
     let as_of = observed.min(through);
     let recent = Workload::from_requests(ledger.events(&window.group, cycle_start.max(calibration_start), as_of)
@@ -350,20 +361,18 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
     // Only fill unobserved spend at the window average. Apply the recent mix to the remaining allowance.
     let uncovered = (100.0 - remaining - current.points).max(0.0) / calibration.points;
     let mut recorded = Amount::default();
-    for r in events.iter().take_while(|r| r.at <= as_of).filter(|r| r.billable()) { recorded.add(r.amount); }
+    for r in events.iter().take_while(|r| r.at <= as_of).filter(|r| r.billable()) { recorded.add(r.forecast_amount()); }
     let past_tokens = current.amount.tokens as f64 + uncovered * calibration.amount.tokens as f64;
     let future = remaining / points;
     let future_tokens = future * recent.amount.tokens as f64;
     result.remaining_tokens = Some(future_tokens.round() as u64);
     result.total_tokens = Some((past_tokens.max(recorded.tokens as f64) + future_tokens).round() as u64);
-    if result.total_usd.is_some()
+    // Keep the window estimate when none of the recent calls have a complete price.
+    if let Some((cost, recent_cost)) = calibration.amount.usd.zip(recent.amount.usd)
     {
-        let costs = calibration.amount.usd.zip(recent.amount.usd);
-        result.remaining_usd = costs.map(|(_, cost)| future * cost);
-        result.total_usd = costs.map(|(cost, recent_cost)| {
-            let past = current.amount.usd.unwrap_or(0.0) + uncovered * cost;
-            past.max(recorded.usd.unwrap_or(0.0)) + future * recent_cost
-        });
+        let past = current.amount.usd.unwrap_or(0.0) + uncovered * cost;
+        result.remaining_usd = Some(future * recent_cost);
+        result.total_usd = Some(past.max(recorded.usd.unwrap_or(0.0)) + future * recent_cost);
     }
     result.model_mix_requests = Some(recent.calls);
     Some(result)
@@ -409,6 +418,7 @@ pub(super) fn reset(history: &QuotaHistory, key: &QuotaKey, window: &mut QuotaWi
         forecast.remaining_tokens = None;
         forecast.remaining_usd = None;
         forecast.model_mix_requests = None;
+        forecast.missing_price_models.clear();
     }
     Ok(())
 }
@@ -421,15 +431,23 @@ pub(super) fn observe_account(history: &QuotaHistory, sources: &Sources, now: i6
     }
 }
 
-pub(super) fn sync(
-    history: &QuotaHistory, sources: &Sources, tool: &str, now: i64, stopped: &AtomicBool,
-) -> Result<Option<ToolQuota>, Box<dyn std::error::Error>>
+pub(super) fn reprice(history: &QuotaHistory, prices: &Pricing) -> rusqlite::Result<usize>
 {
-    use std::sync::OnceLock;
-    static PRICES: OnceLock<Pricing> = OnceLock::new();
     let mut db = history.connection()?;
     db.execute_batch(index::SCHEMA)?;
-    index::sync(&mut db, sources, tool, PRICES.get_or_init(Pricing::load), now, stopped)?;
+    let tx = db.transaction()?;
+    let rows = index::reprice(&tx, prices)?;
+    tx.commit()?;
+    Ok(rows)
+}
+
+pub(super) fn sync(
+    history: &QuotaHistory, sources: &Sources, tool: &str, now: i64, stopped: &AtomicBool, prices: &Pricing,
+) -> Result<Option<ToolQuota>, Box<dyn std::error::Error>>
+{
+    let mut db = history.connection()?;
+    db.execute_batch(index::SCHEMA)?;
+    index::sync(&mut db, sources, tool, prices, now, stopped)?;
     if tool != "codex" { return Ok(None); }
     // An archived or already-indexed rollout may still be the newest quota after restart.
     let mut latest = Vec::new();
