@@ -202,7 +202,7 @@ export interface QuotaWindow
 export interface QuotaForecast
 {
   basis: 'current' | 'history' | 'insufficient';
-  modelMixRequests?: number | null;
+  weighting: { requests: number; perModel: boolean; shares: [model: string, fraction: number][] } | null;
   observedAt: number;
   usedTokens: number | null;
   usedUsd: number | null;

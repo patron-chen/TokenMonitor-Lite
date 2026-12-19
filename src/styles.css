@@ -461,6 +461,10 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .quota-history-title, .quota-history-current, .quota-history-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
 .forecast-tip strong, .forecast-tip small { display: block; }
 .forecast-tip small { margin-top: 2px; color: var(--muted); font-size: 0.5625rem; }
+.forecast-shares { margin: 5px 0; padding-top: 3px; border-top: 1px solid var(--line); }
+.forecast-shares > div { display: flex; justify-content: space-between; gap: 12px; margin-top: 2px; }
+.forecast-shares > div > :first-child { overflow-wrap: anywhere; }
+.forecast-shares > div > :last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .quota-history-title strong { font-size: 0.75rem; }
 .quota-history-title time, .quota-history-heading > span, .quota-history-footer { color: var(--muted); }
 .quota-history-title time, .quota-history-current b { flex: none; }

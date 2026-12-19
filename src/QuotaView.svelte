@@ -4,7 +4,7 @@
   import type { CodexResetForecast as CodexResetForecastData, QuotaBalance, QuotaKey, Quotas, QuotaWindow, ToolQuota, ToolSelection } from './api';
   import { apiDollars, compact, local, relativeTime, time, toolInfo } from './display';
   import { isChinese } from './language.svelte';
-  import { duration, forecastAmount, forecastLabel, quotaGroups, quotaMoney, remainingPercent, reset, weeklyBudgetLabel } from './quota-display';
+  import { duration, forecastAmount, forecastLabel, modelShare, quotaGroups, quotaMoney, remainingPercent, reset, weeklyBudgetLabel } from './quota-display';
   import { quotaPopup } from './quota-popup';
   import type { QuotaMetric } from './quota-popup';
   import CodexResetForecast from './CodexResetForecast.svelte';
@@ -403,16 +403,32 @@
           {forecast.missingPrice && forecast.usedUsd != null ? local(' priced subtotal', ' 已计价小计') : ''}</div>
       {/if}
       {#if forecast.remainingTokens != null}
+        {#if forecast.totalTokens != null}
+          {@const spent = forecast.totalTokens - forecast.remainingTokens}
+          {@const usd = forecast.totalUsd != null && forecast.remainingUsd != null ? forecast.totalUsd - forecast.remainingUsd : null}
+          {#if spent > (forecast.usedTokens ?? 0) || (usd ?? 0) > (forecast.usedUsd ?? 0) + 0.005}
+            <small>{local('Used incl. estimates', '已用（含补估）')} {forecastAmount(spent, usd)}</small>
+          {/if}
+        {/if}
         {@const remaining = forecastAmount(forecast.remainingTokens, forecast.remainingUsd)}
         <small>{local(`Est. ${remaining} left`, `预计剩余 ${remaining}`)}</small>
       {/if}
       <small>{local('API-equivalent USD', 'API 等值美元')} ·
         {forecast.basis === 'history' ? local('Recent history', '近期历史参考') :
           forecast.basis === 'current' ? local('Current cycle', '本期推算') : forecastLabel(activeWindow, tracked[active.metric.key.tool], now)}</small>
-      {#if forecast.totalTokens != null}
-        <small>{forecast.modelMixRequests && forecast.missingPriceModels.length ? 'Token · ' : ''}{forecast.modelMixRequests
-          ? local(`Model mix · last ${forecast.modelMixRequests} calls`, `按最近 ${forecast.modelMixRequests} 次调用的模型组合`)
-          : local('Window average', '按窗口平均用量')}</small>
+      {#if forecast.weighting}
+        {@const calls = forecast.weighting.requests}
+        <small>{forecast.weighting.perModel
+          ? local('Remaining quota · per-model rates', '剩余额度按各模型消耗率估算')
+          : local('Remaining quota · 7-day group rate', '剩余额度按近 7 天同组平均消耗率估算')}</small>
+        <div class="forecast-shares">
+          <small>{local(`7-day token shares · ${calls} calls`, `近 7 天 Token 占比 · ${calls} 次调用`)}</small>
+          {#each forecast.weighting.shares as [name, fraction]}
+            <div><span>{modelLabel(name)}</span><span>{modelShare(fraction)}</span></div>
+          {/each}
+        </div>
+      {:else if forecast.totalTokens != null}
+        <small>{local('Window average', '按窗口平均用量')}</small>
       {/if}
       {#if forecast.missingPriceModels.length}
         <div class="forecast-warning">

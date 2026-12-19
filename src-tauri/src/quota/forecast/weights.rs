@@ -2,8 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Amount, MIN_POINTS};
 
-pub(super) const RECENT_REQUESTS: usize = 20;
-
 #[derive(Clone, Copy)]
 pub(super) struct Request
 {
@@ -42,20 +40,39 @@ fn included_speed(model: &str, tier: &str) -> Option<f64>
 }
 
 #[derive(Default)]
-pub(super) struct Models(HashMap<(String, Option<String>), usize>);
+pub(super) struct Models
+{
+    ids: HashMap<(String, Option<String>), usize>,
+    names: Vec<String>,
+}
 
 impl Models
 {
+    fn name(&self, id: Option<usize>) -> &str
+    {
+        id.and_then(|id| self.names.get(id)).map_or("unknown", String::as_str)
+    }
+
     pub(super) fn names(&self, ids: &HashSet<Option<usize>>) -> Vec<String>
     {
-        if ids.is_empty() { return Vec::new(); }
         // The same model can have several learned rates for different service tiers.
-        let mut names: Vec<_> = self.0.iter().filter(|(_, id)| ids.contains(&Some(**id)))
-            .map(|((name, _), _)| name.clone()).collect();
-        if ids.contains(&None) { names.push("unknown".into()); }
+        let mut names: Vec<_> = ids.iter().map(|&id| self.name(id).to_owned()).collect();
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    pub(super) fn shares(&self, requests: &[Request], total: u64) -> Vec<(String, f64)>
+    {
+        // Show raw Token shares across tiers. Speed factors only affect the predicted quota drop.
+        let mut tokens = HashMap::new();
+        for r in requests.iter().filter(|r| r.billable())
+        {
+            *tokens.entry(self.name(r.model)).or_insert(0u64) += r.amount.tokens;
+        }
+        let mut sorted: Vec<_> = tokens.into_iter().collect();
+        sorted.sort_unstable_by_key(|&(name, count)| (std::cmp::Reverse(count), name));
+        sorted.into_iter().map(|(name, count)| (name.to_owned(), count as f64 / total as f64)).collect()
     }
 
     pub(super) fn identify(&mut self, tool: &str, model: &str, tier: Option<&str>) -> (Option<usize>, f64)
@@ -66,8 +83,10 @@ impl Models
         let tier = tier.unwrap_or("").trim().to_ascii_lowercase();
         // A missing/undocumented Codex tier learns its own observed rate. Never assume it was Standard.
         let factor = if tool == "codex" { included_speed(&model, &tier) } else { Some(1.0) };
-        let id = self.0.len();
-        let model = *self.0.entry((model, factor.is_none().then_some(tier))).or_insert(id);
+        let model = *self.ids.entry((model, factor.is_none().then_some(tier))).or_insert_with_key(|(name, _)| {
+            self.names.push(name.clone());
+            self.names.len() - 1
+        });
         (Some(model), factor.unwrap_or(1.0))
     }
 }
@@ -77,7 +96,6 @@ pub(super) struct Workload
 {
     pub amount: Amount,
     pub calls: usize,
-    pub oldest: Option<i64>,
     units: HashMap<usize, f64>,
     unknown: bool,
 }
@@ -91,7 +109,6 @@ impl Workload
         {
             result.amount.add(event.forecast_amount());
             result.calls += 1;
-            result.oldest = Some(result.oldest.map_or(event.at, |at| at.min(event.at)));
             if let Some(model) = event.model
             {
                 *result.units.entry(model).or_default() += event.amount.tokens as f64 * event.speed_factor;
@@ -113,6 +130,29 @@ struct Rate
 impl Rate
 {
     fn supported(self) -> bool { self.intervals >= 2 && self.points + 1e-9 >= MIN_POINTS && self.units > 0.0 }
+}
+
+#[derive(Default)]
+pub(super) struct GroupRate
+{
+    points: f64,
+    tokens: u64,
+}
+
+impl GroupRate
+{
+    pub(super) fn observe(&mut self, work: &Workload, drop: f64)
+    {
+        self.points += drop;
+        self.tokens += work.amount.tokens;
+    }
+
+    // Use the group's measured rate when individual models lack reliable isolated observations.
+    pub(super) fn predict_points(&self, mix: &Workload) -> Option<f64>
+    {
+        if self.points + 1e-9 < MIN_POINTS || self.tokens == 0 { return None; }
+        Some(mix.amount.tokens as f64 * self.points / self.tokens as f64)
+    }
 }
 
 #[derive(Default)]

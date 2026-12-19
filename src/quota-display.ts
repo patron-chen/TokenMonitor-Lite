@@ -4,7 +4,7 @@ import { locale, localized } from './language.svelte';
 
 const minutes = localized(locale => new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }));
 const percent = localized(locale => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }));
-const budgetPercent = localized(locale => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }));
+const precisePercent = localized(locale => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }));
 
 export function quotaGroups(windows: QuotaWindow[])
 {
@@ -44,13 +44,14 @@ export function reset(at: number | null, now: number, compact = false)
 }
 
 export const remainingPercent = (remaining: number) => percent().format(remaining / 100);
+export const modelShare = (fraction: number) => fraction < 0.001 ? '<' + precisePercent().format(0.001) : precisePercent().format(fraction);
 
 export function weeklyBudgetLabel(window: QuotaWindow, now: number)
 {
   if (window.minutes !== 10080 || window.remaining >= 100 || !window.resetsAt || window.resetsAt <= now) return '';
 
   const days = (window.resetsAt - now) / 86_400_000;
-  const amount = budgetPercent().format(window.remaining / 100 / Math.max(1, days));
+  const amount = precisePercent().format(window.remaining / 100 / Math.max(1, days));
   return days < 1 ? local(`${amount} left before reset`, `重置前可用 ${amount}`) :
     local(`Daily budget ${amount}`, `日均可用 ${amount}`);
 }

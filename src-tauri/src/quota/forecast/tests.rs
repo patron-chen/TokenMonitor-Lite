@@ -134,18 +134,20 @@ fn antigravity_rebounds_stop_at_unmatched_drops_gaps_and_refills()
 #[test]
 fn new_cycle_uses_only_previous_valid_intervals_until_it_has_five_points()
 {
-    let old = T - 5 * HOUR;
+    // This older cycle can still calibrate a rate but is outside the seven-day weighting period.
+    let old = T - 8 * 24 * HOUR;
     let end = T + 5 * HOUR;
-    let rows = [reading(old, 80.0, T), reading(old + HOUR, 70.0, T), reading(T, 100.0, end),
+    let rows = [reading(old, 80.0, old + 5 * HOUR), reading(old + HOUR, 70.0, old + 5 * HOUR), reading(T, 100.0, end),
         reading(T + HOUR, 98.0, end), reading(T + 2 * HOUR, 95.0, end)];
     let mut data = ledger(vec![unpriced(old + 1, 10_000), request(old + HOUR, 40_000, 0.3), request(T + HOUR, 1000, 0.01),
         request(T + 2 * HOUR, 4000, 0.04)], T + HOUR);
     let mut selected = window(300, end);
     selected.remaining = rows[3].value;
     let historic = estimate("codex", &selected, rows[3].at, &rows, &data, data.through).unwrap();
+    // Only the remaining 98% uses the historical rate. Keep the 1,000 tokens already spent.
     assert_eq!((historic.basis, historic.total_tokens, historic.remaining_tokens, historic.used_tokens),
-        ("history", Some(500_000), Some(490_000), Some(1000)));
-    assert_eq!(historic.total_usd, Some(3.0));
+        ("history", Some(491_000), Some(490_000), Some(1000)));
+    assert!((historic.total_usd.unwrap() - 2.95).abs() < 1e-9);
     assert_eq!(historic.missing_price_models, ["unknown"]);
     data.through += HOUR;
     selected.remaining = rows[4].value;
@@ -231,8 +233,11 @@ fn manual_reset_relearns_from_new_pairs_and_keeps_all_cycle_usage()
     let early = estimate("codex", &selected, data.through, &points, &data, data.through).unwrap();
     assert_eq!((early.basis, early.total_tokens, early.used_tokens), ("insufficient", None, Some(122_000)));
     data.through = T + 5000;
+    selected.remaining = points[6].value;
     let ready = estimate("codex", &selected, data.through, &points, &data, data.through).unwrap();
-    assert_eq!((ready.basis, ready.used_tokens, ready.total_tokens), ("current", Some(125_000), Some(100_000)));
+    assert_eq!((ready.basis, ready.used_tokens, ready.remaining_tokens, ready.total_tokens),
+        ("current", Some(125_000), Some(55_000), Some(180_000)));
+    assert!(ready.weighting.is_none());
     assert!(ready.missing_price && (ready.used_usd.unwrap() - 0.4).abs() < 1e-9);
     assert!(ready.missing_price_models.is_empty());
     assert!((ready.total_usd.unwrap() - 2.0).abs() < 1e-9);
@@ -485,25 +490,39 @@ fn archived_codex_requests_survive_restart_and_duplicate_active_rollouts()
     fs::remove_dir(root).unwrap();
 }
 
+fn two_model_history(duration: i64) -> (Vec<Reading>, Vec<Request>)
+{
+    let old = T - 8 * 24 * HOUR;
+    let mut rows = vec![reading(old, 100.0, old + duration)];
+    let mut history = Vec::new();
+    // Model A gets 200 raw tokens per quota point, model B gets 40.
+    for (i, model) in [0, 1, 0, 1, 0, 1, 0].into_iter().enumerate()
+    {
+        let time = old + (i + 1) as i64;
+        let tokens = if model == 0 { 1000 } else { 200 };
+        history.push(Request { model: Some(model), ..request(time, tokens, tokens as f64 / 1000.0) });
+        rows.push(reading(time, 95.0 - 5.0 * i as f64, old + duration));
+    }
+    rows.push(reading(T, 100.0, T + duration));
+    (rows, history)
+}
+
+fn two_model_ledger(events: Vec<Request>, now: i64) -> Ledger
+{
+    let mut data = ledger(events, now);
+    data.models.identify("codex", "model-a", None);
+    data.models.identify("codex", "model-b", None);
+    data
+}
+
 #[test]
-fn recent_model_mix_projects_only_remaining_quota_in_either_window()
+fn seven_day_mix_weights_tokens_instead_of_the_last_twenty_calls_in_either_window()
 {
     for minutes in [300, 10_080]
     {
         let duration = minutes as i64 * 60_000;
-        let old = T - duration;
         let end = T + duration;
-        let mut rows = vec![reading(old, 100.0, T)];
-        let mut history = Vec::new();
-        // Model A gets 200 raw tokens per quota point, model B gets 40.
-        for (i, model) in [0, 1, 0, 1, 0, 1, 0].into_iter().enumerate()
-        {
-            let time = old + (i + 1) as i64;
-            let tokens = if model == 0 { 1000 } else { 200 };
-            history.push(Request { model: Some(model), ..request(time, tokens, tokens as f64 / 1000.0) });
-            rows.push(reading(time, 95.0 - 5.0 * i as f64, T));
-        }
-        rows.push(reading(T, 100.0, end));
+        let (mut rows, history) = two_model_history(duration);
         for (model, remaining, total) in [(0, 99.0, 20_000), (1, 95.0, 4000)]
         {
             let now = T + 20;
@@ -516,19 +535,19 @@ fn recent_model_mix_projects_only_remaining_quota_in_either_window()
             points.push(reading(now, remaining, end));
             let mut selected = window(minutes, end);
             selected.remaining = remaining;
-            let mut data = ledger(events, now);
+            let mut data = two_model_ledger(events, now);
             let forecast = estimate("codex", &selected, now, &points, &data, now).unwrap();
-            assert_eq!((forecast.used_tokens, forecast.total_tokens, forecast.model_mix_requests),
-                (Some(200), Some(total), Some(20)));
+            assert_eq!((forecast.used_tokens, forecast.total_tokens), (Some(200), Some(total)));
+            assert!(forecast.weighting.is_some_and(|w| w.per_model && w.requests == 20));
             assert!((forecast.total_usd.unwrap() - total as f64 / 1000.0).abs() < 1e-8);
 
-            // A new model and a manual reset each independently invalidate the learned mix.
+            // An unseen model can only use a pooled rate. A manual reset removes all older calibration.
             data.groups.get_mut("").unwrap().last_mut().unwrap().model = Some(2);
             let unknown = estimate("codex", &selected, now, &points, &data, now).unwrap();
-            assert!(unknown.total_tokens.is_some() && unknown.model_mix_requests.is_none());
+            assert!(unknown.total_tokens.is_some() && !unknown.weighting.is_some_and(|w| w.per_model));
             data.groups.get_mut("").unwrap().last_mut().unwrap().model = Some(model);
             selected.forecast_reset_at = Some(T);
-            assert!(estimate("codex", &selected, now, &points, &data, now).unwrap().model_mix_requests.is_none());
+            assert!(!estimate("codex", &selected, now, &points, &data, now).unwrap().weighting.is_some_and(|w| w.per_model));
         }
 
         let mut events = history;
@@ -540,36 +559,109 @@ fn recent_model_mix_projects_only_remaining_quota_in_either_window()
         rows.extend([reading(T + 1, 95.0, end), reading(T + 21, 90.0, end)]);
         let mut selected = window(minutes, end);
         selected.remaining = 90.0;
-        let mut data = ledger(events, T + 21);
+        let mut data = two_model_ledger(events, T + 21);
         let switched = estimate("codex", &selected, data.through, &rows, &data, data.through).unwrap();
-        // The first 1000 tokens retain their measured spend; the last 20 calls price the remaining 90 points.
-        assert_eq!((switched.used_tokens, switched.total_tokens, switched.model_mix_requests),
-            (Some(1200), Some(4800), Some(20)));
-        assert!((switched.total_usd.unwrap() - 4.8).abs() < 1e-8);
-        assert_eq!(switched.remaining_tokens, Some(3600));
-        assert!((switched.remaining_usd.unwrap() - 3.6).abs() < 1e-8);
+        // One large A call and twenty small B calls each account for five points of the ten-point mix.
+        assert_eq!((switched.used_tokens, switched.total_tokens), (Some(1200), Some(12_000)));
+        assert_eq!(switched.weighting, Some(Weighting { requests: 21, per_model: true,
+            shares: vec![("model-a".into(), 5.0 / 6.0), ("model-b".into(), 1.0 / 6.0)] }));
+        assert!((switched.total_usd.unwrap() - 12.0).abs() < 1e-8);
+        assert_eq!(switched.remaining_tokens, Some(10_800));
+        assert!((switched.remaining_usd.unwrap() - 10.8).abs() < 1e-8);
 
         // A component subtotal must not leak into either the recorded floor or the recent mix.
-        data.models.identify("codex", "model-a", None);
-        data.models.identify("codex", "model-b", None);
         for event in data.groups.get_mut("").unwrap().iter_mut().filter(|r| r.at > T + 11)
         {
             event.amount = Amount { tokens: 10, usd: Some(2.0), missing: true };
         }
         let mixed = estimate("codex", &selected, data.through, &rows, &data, data.through).unwrap();
-        assert!((mixed.total_usd.unwrap() - 2.9).abs() < 1e-8);
-        assert!((mixed.remaining_usd.unwrap() - 1.8).abs() < 1e-8);
+        assert!((mixed.total_usd.unwrap() - 11.0).abs() < 1e-8);
+        assert!((mixed.remaining_usd.unwrap() - 9.9).abs() < 1e-8);
         assert_eq!(mixed.missing_price_models, ["model-b"]);
 
-        // No priced recent calls. Keep the other model's contribution to the window average.
+        // All twenty B calls are unpriced. The older A call still contributes to the estimate.
         for event in data.groups.get_mut("").unwrap().iter_mut().filter(|r| r.at > T + 1)
         {
             event.amount = Amount { tokens: 10, usd: None, missing: true };
         }
         let partial = estimate("codex", &selected, data.through, &rows, &data, data.through).unwrap();
-        assert_eq!((partial.total_tokens, partial.model_mix_requests), (Some(4800), Some(20)));
+        assert_eq!((partial.total_tokens, partial.weighting), (Some(12_000), switched.weighting));
         assert_eq!((partial.total_usd, partial.remaining_usd), (Some(10.0), Some(9.0)));
     }
+}
+
+#[test]
+fn rolling_week_keeps_previous_cycles_but_excludes_expired_free_and_unobserved_requests()
+{
+    for minutes in [300, 10_080]
+    {
+        let duration = minutes as i64 * 60_000;
+        let end = T + duration;
+        let now = T + HOUR;
+        let cutoff = now - 7 * 24 * HOUR;
+        let (mut rows, mut events) = two_model_history(duration);
+        // The large A call is in the previous cycle, exactly at the rolling cutoff.
+        events.extend([
+            unpriced(cutoff - 1, 1_000_000),
+            Request { model: Some(0), ..request(cutoff, 1000, 2.0) },
+            Request { speed_factor: 0.0, ..unpriced(T - 1, 1_000_000) },
+            Request { model: Some(1), ..request(T + 1, 100, 0.1) },
+            Request { model: Some(1), ..request(T + 2, 100, 0.1) },
+            Request { model: Some(1), ..request(now, 50_000, 50.0) },
+        ]);
+        rows.push(reading(T + 2, 95.0, end));
+        let mut selected = window(minutes, end);
+        selected.remaining = 95.0;
+        let data = two_model_ledger(events, now);
+        let f = estimate("codex", &selected, T + 2, &rows, &data, now).unwrap();
+        assert!(f.weighting.is_some_and(|w| w.per_model && w.requests == 3));
+        assert_eq!((f.remaining_tokens, f.total_tokens), (Some(11_400), Some(11_600)));
+        assert!((f.remaining_usd.unwrap() - 20.9).abs() < 1e-8);
+        assert!((f.total_usd.unwrap() - 21.1).abs() < 1e-8);
+        assert!(f.missing_price_models.is_empty());
+
+        let expired = estimate("codex", &selected, T + 2, &rows, &data, now + 1).unwrap();
+        assert!(expired.weighting.is_none());
+        assert_eq!(expired.total_tokens, Some(4000));
+    }
+}
+
+#[test]
+fn seven_day_group_rate_uses_only_paired_drops_and_keeps_previous_unpriced_models_visible()
+{
+    let end = T + 5 * HOUR;
+    let now = T + HOUR;
+    let readings = [
+        reading(T - 4 * HOUR, 100.0, T), reading(T - 3 * HOUR, 90.0, T),
+        reading(T, 100.0, end), reading(now, 90.0, end),
+    ];
+    let mut selected = window(300, end);
+    selected.remaining = 90.0;
+    let mut data = ledger(vec![
+        Request { model: Some(0), ..unpriced(T - 3 * HOUR, 1000) },
+        Request { model: Some(1), ..request(T + 1, 2000, 2.0) },
+        Request { model: Some(1), ..request(T + 2, 1000, 1.0) },
+    ], now);
+    data.models.identify("antigravity", "gemini-new", None);
+    data.models.identify("antigravity", "gemini-known", None);
+    let f = estimate("antigravity", &selected, now, &readings, &data, now).unwrap();
+    // 4,000 tokens for 20 points. Only the current cycle's 3,000 tokens count toward spent usage.
+    assert_eq!(f.weighting, Some(Weighting { requests: 3, per_model: false,
+        shares: vec![("gemini-known".into(), 0.75), ("gemini-new".into(), 0.25)] }));
+    assert_eq!((f.used_tokens, f.remaining_tokens, f.total_tokens), (Some(3000), Some(18_000), Some(21_000)));
+    assert_eq!((f.used_usd, f.remaining_usd, f.total_usd), (Some(3.0), Some(13.5), Some(16.5)));
+    assert!(!f.missing_price);
+    assert_eq!(f.missing_price_models, ["gemini-new"]);
+
+    data.gaps.push((T - HOUR, T - HOUR));
+    let gap = estimate("antigravity", &selected, now, &readings, &data, now).unwrap();
+    assert!(gap.weighting.is_none() && gap.missing_price_models.is_empty());
+    assert_eq!(gap.total_tokens, Some(30_000));
+    data.gaps.clear();
+    selected.forecast_reset_at = Some(T);
+    let restarted = estimate("antigravity", &selected, now, &readings, &data, now).unwrap();
+    assert!(restarted.weighting.is_none() && restarted.missing_price_models.is_empty());
+    assert_eq!((restarted.total_tokens, restarted.total_usd), (Some(30_000), Some(30.0)));
 }
 
 #[test]
@@ -584,6 +676,13 @@ fn only_documented_tiers_share_a_rate_and_only_codex_auto_review_is_free()
     assert_eq!(models.identify("codex", "gpt-6.1-sol", Some("ultrafast")).1, 8.0);
     let unspecified = models.identify("codex", "gpt-6.2-astra", None);
     assert_ne!(unspecified.0, model);
+    let (other, _) = models.identify("codex", "gpt-6.2-sol", Some("standard"));
+    let requests = [
+        Request { model, speed_factor: 6.0, ..request(T, 100, 0.1) },
+        Request { model: unspecified.0, ..request(T + 1, 100, 0.1) },
+        Request { model: other, ..request(T + 2, 300, 0.3) },
+    ];
+    assert_eq!(models.shares(&requests, 500), [("gpt-6.2-sol".into(), 0.6), ("gpt-6.2-astra".into(), 0.4)]);
     assert_ne!(models.identify("codex", "gpt-6.2-astra", Some("flex")).0, unspecified.0);
     assert_eq!(models.identify("antigravity", "gpt-6.2-astra", Some("fast")).1, 1.0);
     assert_eq!(models.identify("codex", "codex-auto-review", None), (None, 0.0));

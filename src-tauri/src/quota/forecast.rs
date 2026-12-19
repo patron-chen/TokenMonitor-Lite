@@ -13,9 +13,19 @@ use crate::{
     settings::ToolSelection, sources::Sources,
 };
 use super::{QuotaWindow, ToolQuota};
-use weights::{Calibration, Models, Request, Validation, Workload, RECENT_REQUESTS};
+use weights::{Calibration, GroupRate, Models, Request, Validation, Workload};
 
 const MIN_POINTS: f64 = 5.0;
+const MIX_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Weighting
+{
+    requests: usize,
+    per_model: bool,
+    shares: Vec<(String, f64)>,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +42,7 @@ pub(super) struct Forecast
     total_usd: Option<f64>,
     remaining_tokens: Option<u64>,
     remaining_usd: Option<f64>,
-    model_mix_requests: Option<usize>,
+    weighting: Option<Weighting>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -294,11 +304,16 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
     let mut current = Calibration::default();
     let mut historical = Calibration::default();
     let mut validation = Validation::default();
+    let mut week_rate = GroupRate::default();
     let mut missing_models = HashSet::new();
     // A manual reset starts a new calibration at the next observed reading, even across cycles.
     // Cycle usage still includes all locally recorded requests since the actual quota reset.
     let calibration_start = window.forecast_reset_at.unwrap_or(ledger.since).max(ledger.since);
-    let readings = readings.iter().copied().filter(|p| p.at >= calibration_start && p.at <= ledger.through && p.at <= observed);
+    let mut readings = readings.iter().copied()
+        .filter(|p| p.at >= calibration_start && p.at <= ledger.through && p.at <= observed).peekable();
+    // The first reading is the baseline. Earlier usage stays in the local subtotal, outside the mix.
+    let first_request = readings.peek().map_or(calibration_start, |p| p.at + 1);
+    let week_start = (now - MIX_WINDOW_MS).max(first_request);
     for sample in calibration_samples(readings, ledger, &window.group, duration, start, tool == "antigravity")
     {
         let drop = sample.drop();
@@ -319,6 +334,9 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
                 missing_models.extend(requests.iter().filter(|r| r.billable() && !r.priced()).map(|r| r.model));
             }
         }
+        else { continue; }
+        // A drop straddling the cutoff cannot be divided reliably between the two sides.
+        if sample.first >= week_start { week_rate.observe(&work, drop); }
     }
     let calibration = if current.points + 1e-9 >= MIN_POINTS { Some(("current", &current)) }
         else if historical.points + 1e-9 >= MIN_POINTS { Some(("history", &historical)) } else { None };
@@ -339,42 +357,49 @@ fn estimate(tool: &str, window: &QuotaWindow, observed: i64, readings: &[Reading
         used_usd: used.usd.or_else(|| (!used.missing && through >= start).then_some(0.0)), missing_price: used.missing,
         missing_price_models: ledger.models.names(&missing_models),
         partial: gap || ledger.since > start, total_tokens: None, total_usd: None,
-        remaining_tokens: None, remaining_usd: None, model_mix_requests: None,
+        remaining_tokens: None, remaining_usd: None, weighting: None,
     };
     let Some((basis, calibration)) = calibration else { return Some(result) };
-    let factor = 100.0 / calibration.points;
     let remaining = window.remaining.clamp(0.0, 100.0);
-    let remaining_factor = remaining / calibration.points;
     result.basis = basis;
-    result.total_tokens = Some((calibration.amount.tokens as f64 * factor).round() as u64);
-    result.remaining_tokens = Some((calibration.amount.tokens as f64 * remaining_factor).round() as u64);
-    // The provider reports one shared drop. Project only the priced share of that observed usage.
-    result.total_usd = calibration.amount.usd.map(|usd| usd * factor);
-    result.remaining_usd = calibration.amount.usd.map(|usd| usd * remaining_factor);
-    if !validation.accepted() { return Some(result); }
     let as_of = observed.min(through);
-    let recent = Workload::from_requests(ledger.events(&window.group, cycle_start.max(calibration_start), as_of)
-        .iter().rev().filter(|r| r.billable()).take(RECENT_REQUESTS));
-    if recent.calls < 3 || recent.oldest.is_none_or(|at| ledger.has_gap(at, as_of)) { return Some(result); }
-    let Some(points) = current.predict_points(&historical, &recent) else { return Some(result) };
+    let week = ledger.events(&window.group, week_start, as_of);
+    let mix = Workload::from_requests(week.iter());
+    let mut profile = calibration.amount;
+    let mut points = calibration.points;
+    if mix.calls >= 3 && !ledger.has_gap(week_start, as_of)
+    {
+        let model_points = if validation.accepted() { current.predict_points(&historical, &mix) } else { None };
+        if let Some(drop) = model_points.or_else(|| week_rate.predict_points(&mix))
+        {
+            profile = mix.amount;
+            points = drop;
+            result.weighting = Some(Weighting {
+                requests: mix.calls, per_model: model_points.is_some(), shares: ledger.models.shares(week, mix.amount.tokens),
+            });
+            if mix.amount.missing && week_start < cycle_start
+            {
+                missing_models.extend(week.iter().filter(|r| r.billable() && !r.priced()).map(|r| r.model));
+                result.missing_price_models = ledger.models.names(&missing_models);
+            }
+        }
+    }
 
-    // Only fill unobserved spend at the window average. Apply the recent mix to the remaining allowance.
+    // Keep spent quota independent of the mix. Only fill unobserved spend at the window average.
     let uncovered = (100.0 - remaining - current.points).max(0.0) / calibration.points;
     let mut recorded = Amount::default();
     for r in events.iter().take_while(|r| r.at <= as_of).filter(|r| r.billable()) { recorded.add(r.forecast_amount()); }
     let past_tokens = current.amount.tokens as f64 + uncovered * calibration.amount.tokens as f64;
+    // Scaling the whole week's workload preserves each model's Token share, regardless of call count.
     let future = remaining / points;
-    let future_tokens = future * recent.amount.tokens as f64;
+    let future_tokens = future * profile.tokens as f64;
     result.remaining_tokens = Some(future_tokens.round() as u64);
     result.total_tokens = Some((past_tokens.max(recorded.tokens as f64) + future_tokens).round() as u64);
-    // Keep the window estimate when none of the recent calls have a complete price.
-    if let Some((cost, recent_cost)) = calibration.amount.usd.zip(recent.amount.usd)
-    {
-        let past = current.amount.usd.unwrap_or(0.0) + uncovered * cost;
-        result.remaining_usd = Some(future * recent_cost);
-        result.total_usd = Some(past.max(recorded.usd.unwrap_or(0.0)) + future * recent_cost);
-    }
-    result.model_mix_requests = Some(recent.calls);
+    // Keep the window estimate when no request in the seven-day mix has a complete price.
+    result.remaining_usd = profile.usd.map(|usd| future * usd)
+        .or_else(|| calibration.amount.usd.map(|usd| remaining / calibration.points * usd));
+    let past_usd = current.amount.usd.unwrap_or(0.0) + uncovered * calibration.amount.usd.unwrap_or(0.0);
+    result.total_usd = result.remaining_usd.map(|usd| past_usd.max(recorded.usd.unwrap_or(0.0)) + usd);
     Some(result)
 }
 
@@ -417,7 +442,7 @@ pub(super) fn reset(history: &QuotaHistory, key: &QuotaKey, window: &mut QuotaWi
         forecast.total_usd = None;
         forecast.remaining_tokens = None;
         forecast.remaining_usd = None;
-        forecast.model_mix_requests = None;
+        forecast.weighting = None;
         forecast.missing_price_models.clear();
     }
     Ok(())
