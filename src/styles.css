@@ -302,8 +302,12 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .forecast-info { anchor-name: none; position: relative; }
 .forecast-info::before { content: ""; position: absolute; inset: -3px; }
 .forecast-reset { flex: none; padding: 2px 4px; border-radius: 3px; color: var(--muted); font: 0.5625rem/1.2 var(--font); text-decoration: underline; text-underline-offset: 2px; }
-.forecast-reset:is(:hover, :focus-visible):enabled { color: var(--text); background: #ffffff12; }
-.forecast-reset-error { margin: 3px 0 0; color: #f5abb4; font-size: 0.625rem; }
+.forecast-refresh { display: inline-flex; align-items: center; gap: 3px; padding: 1px 4px; border-radius: 3px; color: var(--accent); white-space: nowrap; vertical-align: middle; }
+.forecast-refresh .icon { width: 1em; height: 1em; }
+.forecast-refresh:disabled { opacity: 1; color: var(--muted); cursor: progress; }
+:is(.forecast-reset, .forecast-refresh):is(:hover, :focus-visible):enabled { color: var(--text); background: #ffffff12; }
+.forecast-feedback, .forecast-error { display: block; margin: 3px 0 0; color: var(--muted); font-size: 0.625rem; }
+.forecast-error { color: #f5abb4; }
 .forecast-warning { display: block; margin-top: 3px; color: #ffcf85; font: 0.625rem/1.4 var(--font); overflow-wrap: anywhere; }
 .limits-grid > :only-child { grid-column: 1 / -1; }
 .limits-reading { display: grid; gap: 5px; min-width: 0; padding: 1px 0 2px; border-radius: 4px; text-align: start; }
@@ -569,7 +573,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .tool-modes button[aria-pressed="true"] { color: var(--text); background: #ffffff22; }
 .refresh { margin-left: auto; }
 .tool-modes + .refresh { margin-left: 0; }
-.refresh.working .icon { animation: scan 1s linear infinite; }
+.refresh.working .icon, .forecast-refresh:disabled .icon { animation: scan 1s linear infinite; }
 .footer .icon-button { width: 32px; height: 32px; border-radius: 9px; }
 .settings-back { margin-right: auto; font-weight: 600; }
 .settings-open .settings-button { margin-left: auto; border-color: #8dcefb60; color: var(--accent); }

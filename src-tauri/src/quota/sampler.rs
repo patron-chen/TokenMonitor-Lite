@@ -8,7 +8,7 @@ use super::{QuotaCache, QuotaRefresh};
 
 const TOOLS: [&str; 2] = ["codex", "antigravity"];
 
-enum Signal { Usage([u64; 2]), Prices(Arc<Pricing>), CollectionActive(bool), TrayIdle, Settings, Stop }
+enum Signal { Usage([u64; 2]), Prices(Arc<Pricing>, Vec<Sender<bool>>), CollectionActive(bool), TrayIdle, Settings, Stop }
 
 #[derive(Clone)]
 pub(crate) struct UsageSignal(Sender<Signal>);
@@ -31,9 +31,9 @@ impl UsageSignal
         let _ = self.0.send(Signal::TrayIdle);
     }
 
-    pub fn prices_changed(&self, prices: Arc<Pricing>)
+    pub fn prices_changed(&self, prices: Arc<Pricing>, replies: Vec<Sender<bool>>)
     {
-        let _ = self.0.send(Signal::Prices(prices));
+        let _ = self.0.send(Signal::Prices(prices, replies));
     }
 
     pub fn updated(&self, summary: &Summary)
@@ -176,12 +176,13 @@ fn run(
         match signal
         {
             Ok(Signal::Usage(counts)) => schedule.update(store.get(), Some(counts)),
-            Ok(Signal::Prices(next)) =>
+            Ok(Signal::Prices(next, replies)) =>
             {
                 prices = next;
                 // A price change needs neither new usage nor a fresh quota reading.
-                cache.reprice(&prices);
+                let success = cache.reprice(&prices);
                 changed();
+                for reply in replies { let _ = reply.send(success); }
             }
             Ok(Signal::CollectionActive(value)) => active = value,
             Ok(Signal::TrayIdle) =>
@@ -203,6 +204,67 @@ fn run(
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn manual_price_refresh_replies_after_both_forecasts_are_published()
+    {
+        use std::{cell::RefCell, fs};
+        use serde_json::json;
+
+        let at = chrono::Utc::now().timestamp_millis() - 60_000;
+        let root = std::env::temp_dir().join(format!("lite-price-sampler-{}-{at}", std::process::id()));
+        let sources = Sources::from_home(Some(root.clone()));
+        let file = sources.codex_sessions().join("rollout-price-test.jsonl");
+        fs::create_dir_all(sources.codex_sessions()).unwrap();
+        let limits = |time, used| json!({"type":"event_msg","timestamp":time,"payload":{"type":"token_count",
+            "rate_limits":{"limit_id":"codex","plan_type":"plus",
+                "primary":{"window_minutes":300,"used_percent":used,"resets_at":at+3_600_000},
+                "secondary":{"window_minutes":10080,"used_percent":used,"resets_at":at+86_400_000}}}});
+        let lines = [
+            json!({"type":"turn_context","timestamp":at,"payload":{"model":"gpt-test"}}),
+            limits(at, 10),
+            json!({"type":"token_usage_record","timestamp":at+100,"payload":{"response_id":"a","usage":{"input_tokens":1000}}}),
+            limits(at+200, 20),
+        ];
+        fs::write(&file, lines.map(|line| line.to_string()).join("\r\n")).unwrap();
+        let store = PreferencesStore::load(&root);
+        let tools = ToolSelection { codex: true, antigravity: false, dsh: false };
+        let mut settings = Preferences::default();
+        settings.quotas.tools = tools;
+        settings.collection.tools = tools;
+        store.save(settings).unwrap();
+        let cache = QuotaCache::new(&root, Arc::default());
+        let (sender, receiver) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let table = |name: &str| Arc::new(Pricing::parse(json!({
+            "timestamp":1,"data":{(name):{"input_cost_per_token":0.001}}
+        }).to_string().as_bytes()).unwrap());
+        UsageSignal(sender.clone()).prices_changed(table("gpt-test"), vec![reply]);
+        sender.send(Signal::Stop).unwrap();
+        let published = RefCell::new(Vec::new());
+        run(receiver, &cache, &store, sources.clone(), table("gpt-other"), || {
+            assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            published.borrow_mut().push(json!(cache.cached(tools)));
+        });
+        assert!(result.try_recv().unwrap());
+        let snapshots = published.into_inner();
+        let before = &snapshots[snapshots.len() - 2];
+        let after = snapshots.last().unwrap();
+        assert_eq!(before["checkedAt"], after["checkedAt"]);
+        for i in 0..2
+        {
+            let forecast = &after["tools"][0]["windows"][i]["forecast"];
+            assert_eq!(before["tools"][0]["windows"][i]["forecast"]["missingPriceModels"], json!(["gpt-test"]));
+            assert_eq!(forecast["missingPriceModels"], json!([]));
+            assert_eq!(forecast["totalUsd"], 10.0);
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(sources.codex_sessions()).unwrap();
+        fs::remove_dir(sources.codex_root()).unwrap();
+        fs::remove_file(root.join("quota-history.sqlite")).unwrap();
+        fs::remove_file(root.join("settings.json")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn each_idle_signal_refreshes_quota_only_settings_inside_the_panel_interval()

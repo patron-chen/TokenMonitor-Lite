@@ -1,9 +1,9 @@
-use std::{env, fs, path::Path, process::{Command, Stdio}, sync::{atomic::AtomicBool, Arc}, time::Duration};
+use std::{env, fs, path::Path, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
 
 use serde::Deserialize;
 
 use crate::{pricing::{Pricing, CHECK_INTERVAL}, proxy};
-use super::{run_scan, Period, Summary, Work, Worker};
+use super::{run_tokscale, Period, Summary, Work, Worker};
 
 const RETRY: Duration = Duration::from_secs(60 * 60);
 
@@ -63,36 +63,48 @@ pub(super) fn download(scanner: &Path, staging: &Path, stopped: &AtomicBool) -> 
         use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
         command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
     }
-    let report: Refresh = run_scan(command, stopped).ok()?;
-    let source = report.sources.iter().find(|s| s.source == "litellm" && s.error.is_none() && s.models > 0)?;
+    // Tokscale exits with 1 if any catalog fails. Only a successful LiteLLM entry can authorize the staged file.
+    let report: Refresh = run_tokscale(command, || stopped.load(Ordering::Relaxed),
+        |status| matches!(status.code(), Some(0 | 1))).ok()?;
+    let models = report.litellm_models()?;
     let bytes = fs::read(Pricing::path(staging)).ok()?;
-    Pricing::downloaded(&bytes, source.models)
+    Pricing::downloaded(&bytes, models)
+}
+
+impl Refresh
+{
+    fn litellm_models(&self) -> Option<usize>
+    {
+        self.sources.iter().find(|s| s.source == "litellm" && s.error.is_none() && s.models > 0).map(|s| s.models)
+    }
 }
 
 impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
 {
     pub(super) fn apply_prices(&mut self, next: Option<Arc<Pricing>>, work: &mut Work) -> Duration
     {
-        let Some(next) = next else
+        let replies = std::mem::take(&mut work.price_replies);
+        let result = next.ok_or("download_or_validate").and_then(|prices| {
+            prices.save(&self.config).map_err(|_| "save")?;
+            Ok(prices)
+        });
+        let success = result.is_ok();
+        match result
         {
-            self.log.write(format_args!("pricing refresh result=failed stage=download_or_validate"));
-            return RETRY;
-        };
-        if next.save(&self.config).is_err()
-        {
-            self.log.write(format_args!("pricing refresh result=failed stage=save"));
-            return RETRY;
+            Ok(next) if next.revision != self.prices.revision =>
+            {
+                self.prices = next;
+                // Only the sampler knows when the new missing-model lists are ready.
+                self.samples.prices_changed(self.prices.clone(), replies);
+                self.refresh_priced_periods(work);
+                self.log.write(format_args!("pricing refresh result=updated repricing=scheduled"));
+                return CHECK_INTERVAL;
+            }
+            Ok(_) => self.log.write(format_args!("pricing refresh result=unchanged")),
+            Err(stage) => self.log.write(format_args!("pricing refresh result=failed stage={stage}")),
         }
-        if next.revision == self.prices.revision
-        {
-            self.log.write(format_args!("pricing refresh result=unchanged"));
-            return CHECK_INTERVAL;
-        }
-        self.prices = next;
-        self.samples.prices_changed(self.prices.clone());
-        self.refresh_priced_periods(work);
-        self.log.write(format_args!("pricing refresh result=updated repricing=scheduled"));
-        CHECK_INTERVAL
+        for reply in replies { let _ = reply.send(success); }
+        if success { CHECK_INTERVAL } else { RETRY }
     }
 
     pub(super) fn refresh_priced_periods(&self, work: &mut Work)
@@ -123,6 +135,41 @@ mod tests
     }
 
     #[test]
+    fn a_partial_refresh_requires_the_litellm_catalog_to_succeed()
+    {
+        let models = |sources| serde_json::from_value::<Refresh>(serde_json::json!({ "sources": sources })).unwrap().litellm_models();
+        let ok = serde_json::json!({"source":"litellm","models":52});
+        let failed = serde_json::json!({"source":"models.dev","models":0,"error":"timeout"});
+        assert_eq!(models(vec![ok, failed]), Some(52));
+        let other = serde_json::json!({"source":"openrouter","models":10});
+        assert_eq!(models(vec![other.clone()]), None);
+        assert_eq!(models(vec![other, serde_json::json!({"source":"litellm","models":52,"error":"timeout"})]), None);
+    }
+
+    #[test]
+    fn manual_refresh_skips_both_delays_and_joins_a_running_download()
+    {
+        use super::super::{Signal, UsageSignal};
+        use std::{sync::mpsc, time::Instant};
+
+        let now = Instant::now();
+        let samples = UsageSignal::disconnected();
+        for delay in [CHECK_INTERVAL, RETRY, Duration::ZERO]
+        {
+            let mut work = Work::new();
+            work.price_check = Some(now + delay);
+            let (reply, _) = mpsc::channel();
+            // A due automatic check may already have started when the user clicks.
+            assert_eq!(work.take_price_check(now), delay.is_zero());
+            work.receive(Signal::RefreshPrices(reply.clone()), &samples);
+            assert_eq!(work.take_price_check(now), !delay.is_zero());
+            work.receive(Signal::RefreshPrices(reply), &samples);
+            assert!(!work.take_price_check(now));
+            assert_eq!(work.price_replies.len(), 2);
+        }
+    }
+
+    #[test]
     fn refresh_keeps_good_cache_on_failure_and_only_queues_scans_for_new_prices()
     {
         use super::super::{AppLog, Cache, Job, PreferencesStore, Sources, UsageSignal};
@@ -148,9 +195,15 @@ mod tests
             stopped: Arc::default(), changed: |_, _, _| {},
         };
         let mut work = Work::new();
+        let (reply, results) = std::sync::mpsc::channel();
+        work.price_replies.push(reply.clone());
         assert_eq!(worker.apply_prices(None, &mut work), RETRY);
+        assert!(!results.try_recv().unwrap());
         assert_eq!(Pricing::open(&config).unwrap().revision, initial.revision);
+        work.price_replies.extend([reply.clone(), reply]);
         assert_eq!(worker.apply_prices(Some(table(20, 1.0)), &mut work), CHECK_INTERVAL);
+        assert_eq!(results.try_iter().collect::<Vec<_>>(), [true, true]);
+        assert!(work.price_replies.is_empty());
         assert!(work.jobs.is_empty());
         assert_eq!(Pricing::open(&config).unwrap().next_check(20), CHECK_INTERVAL);
         assert_eq!(worker.apply_prices(Some(table(30, 2.0)), &mut work), CHECK_INTERVAL);
@@ -193,8 +246,10 @@ mod tests
         }
         let cache = staging.join("cache");
         fs::remove_file(cache.join("pricing-litellm.json")).unwrap();
-        fs::remove_file(cache.join("pricing-models-dev.json")).unwrap();
-        fs::remove_file(cache.join("pricing-openrouter.json")).unwrap();
+        let models_dev = cache.join("pricing-models-dev.json");
+        if models_dev.exists() { fs::remove_file(models_dev).unwrap(); }
+        let openrouter = cache.join("pricing-openrouter.json");
+        if openrouter.exists() { fs::remove_file(openrouter).unwrap(); }
         fs::remove_dir(cache).unwrap();
         fs::remove_file(staging.join(".settings.lock")).unwrap();
         fs::remove_file(staging.join("settings.json")).unwrap();

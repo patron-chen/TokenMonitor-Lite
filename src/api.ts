@@ -417,6 +417,7 @@ export const backend = {
     observedAt: [number | null, number | null]) =>
     invoke<void>('record_banked_reset_panel', { limitsView, codexEnabled, readFailed, count, rendered, observedAt }),
   quotaHistory: (key: QuotaKey) => invoke<QuotaHistory>('get_quota_history', { key }),
+  refreshPrices: () => invoke<Quotas>('refresh_prices'),
   resetQuotaForecast: (key: QuotaKey) => invoke<Quotas>('reset_quota_forecast', { key }),
   forecastUpdated: (callback: (snapshot: Quotas) => void) =>
     listen<Quotas>('quota-forecast-updated', event => callback(event.payload)),

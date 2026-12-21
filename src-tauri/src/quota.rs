@@ -243,9 +243,9 @@ impl QuotaCache
         Ok(snapshot.for_tools(tools))
     }
 
-    fn reprice(&self, prices: &Pricing)
+    fn reprice(&self, prices: &Pricing) -> bool
     {
-        let Some(history) = &self.history else { return };
+        let Some(history) = &self.history else { return false };
         let start = Instant::now();
         match forecast::reprice(history, prices)
         {
@@ -253,8 +253,13 @@ impl QuotaCache
             {
                 self.log.write(format_args!("pricing forecast result=updated rows={rows}"));
                 self.publish_samples(ToolSelection::default(), "pricing", vec![], start);
+                true
             }
-            Err(_) => self.log.write(format_args!("pricing forecast result=failed")),
+            Err(_) =>
+            {
+                self.log.write(format_args!("pricing forecast result=failed"));
+                false
+            }
         }
     }
 

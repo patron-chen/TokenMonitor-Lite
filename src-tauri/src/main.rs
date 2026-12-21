@@ -443,6 +443,16 @@ fn record_banked_reset_panel(
 }
 
 #[tauri::command]
+async fn refresh_prices(app: AppHandle) -> Result<Quotas, String>
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Arc<Engine>>().refresh_prices()?;
+        let tools = app.state::<Arc<PreferencesStore>>().get().quotas.tools;
+        app.state::<Arc<QuotaCache>>().cached(tools).ok_or_else(|| "Quota forecast is unavailable.".to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn reset_quota_forecast(
     quotas: State<'_, Arc<QuotaCache>>, store: State<'_, Arc<PreferencesStore>>, key: QuotaKey,
 ) -> Result<Quotas, String>
@@ -564,7 +574,7 @@ fn main()
         .invoke_handler(tauri::generate_handler![
             details_ready, dismiss_window, get_view_state, remember_view, remember_size, set_appearance, set_preferences, get_collection_status,
             get_summary, get_activity, get_quotas, get_codex_reset_forecast, open_codex_reset_forecast_page,
-            record_banked_reset_panel, get_quota_history, reset_quota_forecast,
+            record_banked_reset_panel, get_quota_history, reset_quota_forecast, refresh_prices,
             quota_popup::set_quota_popup, quota_popup::report_quota_popup, list_sessions, get_session_detail, refresh,
             updates::update_status, updates::check_updates, updates::download_update, updates::install_update,
             updates::open_update_releases, proxy::get_proxy_settings, proxy::set_proxy_settings,

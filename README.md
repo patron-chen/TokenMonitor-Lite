@@ -31,7 +31,7 @@ Antigravity 从执行配置的模型变体读取思考等级，会话摘要显�
 
 费用是 API 价格估算。部分模型或 Token 项缺价时显示已计价小计，全部缺价时显示暂无估价。Lite 和 Tokscale 共用数据目录下的 `tokscale/cache/pricing-litellm.json`。启动时先读取本机缓存，缓存缺失或损坏时使用 [内置价表](https://github.com/BerriAI/litellm/blob/0862d514db51561b85e7dd9b0764c3d407c35d3a/model_prices_and_context_window.json)（2026-12-19，含 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)）。
 
-首次使用或距上次成功更新满 24 小时，Lite 在后台运行 [`tokscale pricing refresh`](https://github.com/junhoyeo/tokscale/blob/main/docs/offline.md)。Tokscale 会下载 LiteLLM、OpenRouter 和 models.dev 目录，Lite 只启用通过校验的 LiteLLM 价表。更新失败时继续使用原价表，运行期间 1 小时后重试。日常用量扫描仍以离线方式运行。价表只更新下载时间时不会触发重算。
+首次使用或距上次成功更新满 24 小时，Lite 在后台运行 [`tokscale pricing refresh`](https://github.com/junhoyeo/tokscale/blob/main/docs/offline.md)。Tokscale 会下载 LiteLLM、OpenRouter 和 models.dev 目录。Lite 只启用下载成功且通过校验的 LiteLLM 价表，其他目录下载失败不影响此次更新。LiteLLM 更新失败时继续使用原价表，运行期间 1 小时后重试。日常用量扫描仍以离线方式运行。价表只更新下载时间时不会触发重算。
 
 Codex 和 Antigravity 的用量统计、额度预测共用一套模型别名规则。Lite 优先使用完整型号的报价，再在同一供应商内识别版本写法、发布日期、发布标记和推理档位。例如 `gpt-6.3-astra-xhigh` 可匹配 `gpt-6.3-astra`，`claude-opus-4.6-thinking` 可匹配 `claude-opus-4-6`，`gemini-4-helium` 可匹配 `gemini-4-helium-eap`。也支持 `-control`、`-tiered` 和 `gemini-3.8-flash-n` 这类 Flash 单字母实验后缀。
 
@@ -57,7 +57,9 @@ Codex 日志明确记录速度档位时，Lite 使用 OpenAI 公布的同模型�
 
 Antigravity 按服务返回的模型组分别校准 5 小时与每周额度。同一周期内读数回跳时，将受影响区间的净扣减与整段已记录的请求配对。Google 说明同组模型共享两种窗口，基础额度取决于工作量和可用容量。[Google 模型额度分组](https://antigravity.google/docs/cli/commands/usage) · [Google 基础额度说明](https://antigravity.google/docs/plans)
 
-Codex 和 Antigravity 的整窗和剩余金额均按共享价表的 API 基础价折算。部分模型缺价时，Token 预测仍包含所有消耗额度的请求，金额只统计完整计价的请求，标为「部分估算」。加权时，Lite 用近 7 天完整计价请求的金额小计除以同期计入额度的 Token 总量，再乘以预计剩余 Token。近 7 天的模型组合全部缺价时，金额沿用窗口平均估算。若有效样本全部缺价，显示「暂无估价」。悬停或点击预测旁的 `!` 可查看缺价模型列表。价表补齐并重算后，提示自动消失。
+Codex 和 Antigravity 的整窗和剩余金额均按共享价表的 API 基础价折算。部分模型缺价时，Token 预测仍包含所有消耗额度的请求，金额只统计完整计价的请求，标为「部分估算」。加权时，Lite 用近 7 天完整计价请求的金额小计除以同期计入额度的 Token 总量，再乘以预计剩余 Token。近 7 天的模型组合全部缺价时，金额沿用窗口平均估算。若有效样本全部缺价，显示「暂无估价」。悬停或点击预测旁的 `!` 可查看缺价模型列表。
+
+点击缺价提示后的「刷新单价」，可立即联网更新共享价表，无需等待自动更新或重置预测。刷新期间各窗口共用一次下载。单价变化后，Lite 自动重算预估，已补齐的窗口会隐藏提示和按钮。若最新价表仍缺价，点击处会显示「已刷新，部分模型仍缺价」。下载、校验或保存失败时保留原价表，可再次点击重试。
 
 点击预测旁的「重置」，可让对应工具、模型组的单个窗口重新采样。本周期已用 Token、估价和额度历史均保留。从重置后的首次有效额度读数开始，累计有效扣减达到 5 个百分点即可重新显示预测。重启 Lite 后仍按这个起点计算。
 

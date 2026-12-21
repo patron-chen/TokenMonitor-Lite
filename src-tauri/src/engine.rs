@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -43,6 +43,7 @@ struct Progress
 enum Signal
 {
     Scan(Period),
+    RefreshPrices(mpsc::Sender<bool>),
     Prices(Option<Arc<Pricing>>),
     Activity(bool, mpsc::Sender<Result<Activity, String>>),
     Sync(SyncScan),
@@ -135,6 +136,18 @@ impl Engine
             state.running = true;
             state.failure = None;
             let _ = self.signals.send(Signal::Scan(period));
+        }
+    }
+
+    pub fn refresh_prices(&self) -> Result<(), String>
+    {
+        let (reply, result) = mpsc::channel();
+        self.signals.send(Signal::RefreshPrices(reply)).map_err(|_| "Usage worker is unavailable.")?;
+        match result.recv()
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Could not refresh model prices.".into()),
+            Err(_) => Err("Price refresh was interrupted.".into()),
         }
     }
 
@@ -353,7 +366,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
         {
             self.refresh_priced_periods(&mut work);
         }
-        let mut price_check = Some(Instant::now() + self.prices.next_check(Utc::now().timestamp() as u64));
+        work.price_check = Some(Instant::now() + self.prices.next_check(Utc::now().timestamp() as u64));
         let mut period_key = current_span(Period::Today).key();
         let mut revision = 0;
         self.publish(Period::Today, revision);
@@ -390,9 +403,8 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
                 work.invalidate();
             }
             let now = Instant::now();
-            if price_check.is_some_and(|due| due <= now)
+            if work.take_price_check(now)
             {
-                price_check = None;
                 let (scanner, staging) = (self.scanner.clone(), self.config.join("refresh"));
                 let (send, stopped) = (self.signals.clone(), self.stopped.clone());
                 self.log.write(format_args!("pricing refresh result=started"));
@@ -424,7 +436,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
                     {
                         // Commit between scans so one report always sees a single price list.
                         let delay = self.apply_prices(next, &mut work);
-                        price_check = Some(Instant::now() + delay);
+                        work.price_check = Some(Instant::now() + delay);
                         continue;
                     }
                     Job::Activity(force, reply) =>
@@ -471,7 +483,7 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
             let now = Utc::now();
             let until_midnight = (next_midnight(now, today.zone) - now).to_std().unwrap_or(Duration::ZERO);
             let idle_due = work.schedule.idle_deadline().filter(|_| settings.tools.any() || preferences.quotas.tools.any());
-            let until_signal = watch_due.into_iter().chain(idle_due).chain(price_check).min()
+            let until_signal = watch_due.into_iter().chain(idle_due).chain(work.price_check).min()
                 .map(|due| due.saturating_duration_since(Instant::now()))
                 .unwrap_or(until_midnight).min(until_midnight);
             if let Ok(signal) = self.wait(until_signal, work.schedule.hovered)
@@ -603,9 +615,9 @@ impl<F: Fn(Period, u64, Option<Summary>)> Worker<F>
         {
             command.args(["--window", &format!("d{date}:{date}:{date}")]);
         }
-        let result: WindowReport = run_scan_until(command, || {
+        let result: WindowReport = run_tokscale(command, || {
             self.stopped.load(Ordering::Relaxed) || request.cancelled.load(Ordering::Relaxed)
-        })?;
+        }, ExitStatus::success)?;
         if result.schema_version != 1 { return Err("Unsupported scanner window report.".into()); }
         let mut windows = result.windows;
         let prices = &self.prices;
@@ -667,6 +679,8 @@ struct Work
 {
     jobs: VecDeque<Job>,
     schedule: Schedule,
+    price_check: Option<Instant>,
+    price_replies: Vec<mpsc::Sender<bool>>,
     invalidated: bool,
 }
 
@@ -674,7 +688,18 @@ impl Work
 {
     fn new() -> Self
     {
-        Self { jobs: VecDeque::new(), schedule: Schedule::new(Instant::now()), invalidated: false }
+        Self {
+            jobs: VecDeque::new(), schedule: Schedule::new(Instant::now()), invalidated: false,
+            price_check: None, price_replies: Vec::new(),
+        }
+    }
+
+    fn take_price_check(&mut self, now: Instant) -> bool
+    {
+        // No deadline while a download is running. Manual requests join that download.
+        if !self.price_check.is_some_and(|due| due <= now || !self.price_replies.is_empty()) { return false; }
+        self.price_check = None;
+        true
     }
 
     fn watch_deadline(&self, pending: Option<Writes>, sync_live: bool) -> Option<Instant>
@@ -691,6 +716,7 @@ impl Work
             Signal::Wake => (),
             Signal::Resume => self.invalidate(),
             Signal::Scan(period) => self.scan(period),
+            Signal::RefreshPrices(reply) => self.price_replies.push(reply),
             Signal::Prices(next) => self.jobs.push_front(Job::Prices(next)),
             Signal::Activity(force, reply) => self.jobs.push_back(Job::Activity(force, reply)),
             Signal::Sync(request) => self.jobs.push_back(Job::Sync(request)),
@@ -865,10 +891,12 @@ fn scanner_command(scanner: &Path, config: &Path, sources: &Sources, span: &Span
 
 fn run_scan<T: DeserializeOwned + Send>(command: Command, stopped: &AtomicBool) -> Result<T, String>
 {
-    run_scan_until(command, || stopped.load(Ordering::Relaxed))
+    run_tokscale(command, || stopped.load(Ordering::Relaxed), ExitStatus::success)
 }
 
-fn run_scan_until<T: DeserializeOwned + Send>(mut command: Command, stopped: impl Fn() -> bool) -> Result<T, String>
+fn run_tokscale<T: DeserializeOwned + Send>(
+    mut command: Command, stopped: impl Fn() -> bool, accept_exit: fn(&ExitStatus) -> bool,
+) -> Result<T, String>
 {
     let mut child = command.spawn().map_err(|_| "Could not start the bundled Tokscale scanner.".to_string())?;
     let stdout = child.stdout.take().expect("piped stdout");
@@ -894,7 +922,7 @@ fn run_scan_until<T: DeserializeOwned + Send>(mut command: Command, stopped: imp
             }
             match child.try_wait()
             {
-                Ok(Some(status)) if status.success() => break Ok(()),
+                Ok(Some(status)) if accept_exit(&status) => break Ok(()),
                 Ok(Some(_)) => break Err("Tokscale could not finish the scan.".into()),
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
                 Err(_) =>

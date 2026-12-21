@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { backend, toolIds } from './api';
   import type { CodexResetForecast as CodexResetForecastData, QuotaBalance, QuotaKey, Quotas, QuotaWindow, ToolQuota, ToolSelection } from './api';
-  import { apiDollars, compact, local, relativeTime, time, toolInfo } from './display';
+  import { apiDollars, compact, icons, local, relativeTime, time, toolInfo } from './display';
   import { isChinese } from './language.svelte';
   import { duration, forecastAmount, forecastLabel, modelShare, quotaGroups, quotaMoney, remainingPercent, reset, weeklyBudgetLabel } from './quota-display';
   import { quotaPopup } from './quota-popup';
@@ -25,6 +25,9 @@
   let active = $state<{ metric: QuotaMetric; anchor: HTMLButtonElement; forecast: boolean; id: number; focusPopup: boolean } | null>(null);
   let historyTop = $state<number | null>(null);
   let resetState = $state<Record<string, 'pending' | 'failed'>>({});
+  // All forecasts use one price list. Only the clicked row shows the result.
+  let priceRefresh = $state<{ id: string; status: 'pending' | 'done' | 'failed' } | null>(null);
+  let refreshingPrices = $derived(priceRefresh?.status === 'pending');
   let popupRequested = false;
   let pinned = false;
   let hoverBlocked = false;
@@ -242,6 +245,25 @@
     if (active?.anchor !== anchor) void open(metric, anchor, true);
   }
 
+  async function refreshPrices(id: string)
+  {
+    if (refreshingPrices) return;
+    dismiss();
+    priceRefresh = { id, status: 'pending' };
+    try
+    {
+      onUpdate(await backend.refreshPrices());
+      priceRefresh = { id, status: 'done' };
+    }
+    catch { priceRefresh = { id, status: 'failed' }; }
+  }
+
+  $effect(() => {
+    if (priceRefresh?.status !== 'done') return;
+    const timer = setTimeout(() => { priceRefresh = null; }, 5000);
+    return () => clearTimeout(timer);
+  });
+
   async function resetForecast(key: QuotaKey)
   {
     const id = JSON.stringify(key);
@@ -296,7 +318,8 @@
 
 {#snippet windowRow(provider: ToolQuota, window: QuotaWindow)}
   {@const metric = windowMetric(provider, window)}
-  {@const resetting = resetState[JSON.stringify(metric.key)]}
+  {@const id = JSON.stringify(metric.key)}
+  {@const resetting = resetState[id]}
   {@const weeklyBudget = weeklyBudgetLabel(window, now)}
   {@const estimate = tracked[provider.tool] && window.resetsAt && window.resetsAt > now ? window.forecast : null}
   {@const missing = estimate?.missingPriceModels ?? []}
@@ -331,15 +354,28 @@
         {/if}
       </div>
       {#if missing.length}
-        <small class="forecast-warning" title={missing.map(modelLabel).join(' · ')}>
-          {#if estimate?.totalUsd != null}{local('Partial estimate', '部分估算')} ·
-          {:else if estimate?.totalTokens != null}{local('No price estimate', '暂无估价')} · {/if}
-          {missing.length === 1 ? local(`Unpriced · ${modelLabel(missing[0])}`, `缺价 · ${modelLabel(missing[0])}`)
-            : local(`${missing.length} unpriced models`, `${missing.length} 个模型缺价`)}
+        {@const label = refreshingPrices ? local('Refreshing…', '刷新中…') : local('Refresh prices', '刷新单价')}
+        <small class="forecast-warning">
+          <span title={missing.map(modelLabel).join(' · ')}>
+            {#if estimate?.totalUsd != null}{local('Partial estimate', '部分估算')} ·
+            {:else if estimate?.totalTokens != null}{local('No price estimate', '暂无估价')} · {/if}
+            {missing.length === 1 ? local(`Unpriced · ${modelLabel(missing[0])}`, `缺价 · ${modelLabel(missing[0])}`)
+              : local(`${missing.length} unpriced models`, `${missing.length} 个模型缺价`)}
+          </span>
+          <button type="button" class="forecast-refresh" disabled={refreshingPrices}
+            aria-label={[label, toolInfo(provider.tool).name, metric.label].join(' · ')}
+            title={local('Download the latest model prices', '联网获取最新模型单价')} onclick={() => refreshPrices(id)}>
+            <span class="icon" style:--icon={'url(' + icons.refresh + ')'} aria-hidden="true"></span>{label}
+          </button>
         </small>
+        {#if priceRefresh?.id === id && priceRefresh.status === 'done'}
+          <small class="forecast-feedback" role="status">{local('Refreshed. Some model prices are still missing.', '已刷新，部分模型仍缺价')}</small>
+        {:else if priceRefresh?.id === id && priceRefresh.status === 'failed'}
+          <p class="forecast-error" role="alert">{local('Refresh failed. Try again.', '刷新失败，请重试。')}</p>
+        {/if}
       {/if}
       {#if weeklyBudget}<small class="limits-budget">{weeklyBudget}</small>{/if}
-      {#if resetting === 'failed'}<p class="forecast-reset-error" role="alert">{local('Reset failed. Try again.', '重置失败，请重试。')}</p>{/if}
+      {#if resetting === 'failed'}<p class="forecast-error" role="alert">{local('Reset failed. Try again.', '重置失败，请重试。')}</p>{/if}
     {/if}
   </div>
 {/snippet}
