@@ -33,7 +33,9 @@ Antigravity 从执行配置的模型变体读取思考等级，会话摘要显�
 
 首次使用或距上次成功更新满 24 小时，Lite 在后台运行 [`tokscale pricing refresh`](https://github.com/junhoyeo/tokscale/blob/main/docs/offline.md)。Tokscale 会下载 LiteLLM、OpenRouter 和 models.dev 目录。Lite 只启用下载成功且通过校验的 LiteLLM 价表，其他目录下载失败不影响此次更新。LiteLLM 更新失败时继续使用原价表，运行期间 1 小时后重试。日常用量扫描仍以离线方式运行。价表只更新下载时间时不会触发重算。
 
-Codex 和 Antigravity 的用量统计、额度预测共用一套模型别名规则。Lite 优先使用完整型号的报价，再在同一供应商内识别版本写法、发布日期、发布标记和推理档位。例如 `gpt-6.3-astra-xhigh` 可匹配 `gpt-6.3-astra`，`claude-opus-4.6-thinking` 可匹配 `claude-opus-4-6`，`gemini-4-helium` 可匹配 `gemini-4-helium-eap`。也支持 `-control`、`-tiered` 和 `gemini-3.8-flash-n` 这类 Flash 单字母实验后缀。
+Codex 和 Antigravity 的用量统计、额度预测共用一套模型别名规则。Lite 优先使用完整型号的报价，再在同一供应商内识别版本写法、发布日期、发布标记和推理档位。例如 `gpt-6.3-astra-xhigh` 可匹配 `gpt-6.3-astra`，`claude-opus-4.6-thinking` 可匹配 `claude-opus-4-6`。也支持 `-control`、`-tiered` 和 `gemini-3.8-flash-n` 这类 Flash 单字母实验后缀。
+
+Antigravity 记录的 `gemini-4-helium` 没有独立报价时，Lite 可使用 [Google 公布的 `gemini-helium`](https://aistudio.google.com/docs/pricing#gemini-helium) 在当前价表中的单价。即使价表移除了 `gemini-4-helium-eap`，已缓存的用量和额度预测仍会随单价更新。
 
 Lite 保留型号、版本和参数规模的区别，例如不会用普通 Codex 的价格估算 Codex Max 或 Spark。别名对应多种报价、没有同型号报价或缺少用到的 Token 单价时，仍标记为缺价。价表或匹配规则更新后会自动重算缓存金额，无需重置预测。
 

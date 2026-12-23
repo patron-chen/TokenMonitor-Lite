@@ -123,14 +123,19 @@ impl Pricing
         {
             let provider = price.litellm_provider.as_str();
             let Some(model) = model_id(provider, key) else { continue };
-            let id = spelling(model);
+            let id = match (provider, model)
+            {
+                // Antigravity still logs the versioned name after LiteLLM retired gemini-4-helium-eap.
+                ("gemini", "gemini-helium") => "gemini-4-helium".to_owned(),
+                _ => spelling(model),
+            };
             let mut base = id.as_str();
             loop
             {
                 if base != model && self.exact(provider, base).is_none()
                 {
                     let candidate = aliases.entry(format!("{provider}/{base}")).or_insert(Some(price));
-                    // A short Gemini name can corroborate a versioned quote, never substitute for one.
+                    // Reject a conflicting short quote even when there is only one versioned release.
                     let short = gemini_release(base).and_then(|(_, name)| self.exact(provider, &format!("gemini-{name}")));
                     if *candidate != Some(price) || short.is_some_and(|other| other != price)
                     {

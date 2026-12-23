@@ -358,6 +358,7 @@ fn repricing_cached_counts_updates_both_windows_without_rereading_a_rollout()
 #[test]
 fn cached_aliases_restore_both_windows_for_codex_and_each_antigravity_group()
 {
+    let prices = Pricing::bundled();
     for (tool, group, model, rates) in [
         ("codex", "", "gpt-6.3-astra-xhigh", (8.0, 40.0, 0.4)),
         ("antigravity", "Gemini", "gemini-4-helium", (1.5, 7.5, 0.075)),
@@ -367,11 +368,21 @@ fn cached_aliases_restore_both_windows_for_codex_and_each_antigravity_group()
     {
         let (input, output, cached) = rates;
         let expected = (400.0 * input + 150.0 * output + 450.0 * cached) / 1e6;
-        check_alias_forecast(tool, group, model, expected);
+        check_alias_forecast(&prices, tool, group, model, expected);
     }
 }
 
-fn check_alias_forecast(tool: &'static str, group: &str, model: &str, expected: f64)
+#[test]
+fn refreshed_helium_rates_restore_both_windows_without_an_eap_quote()
+{
+    // Use different rates from the snapshot to catch a stale bundled fallback.
+    let prices = Pricing::downloaded(br#"{"timestamp":100,"data":{
+        "gemini/gemini-helium":{"input_cost_per_token":2e-6,"output_cost_per_token":8e-6,"cache_read_input_token_cost":1e-7}
+    }}"#, 1).unwrap();
+    check_alias_forecast(&prices, "antigravity", "Gemini", "gemini-4-helium", 0.002045);
+}
+
+fn check_alias_forecast(prices: &Pricing, tool: &'static str, group: &str, model: &str, expected: f64)
 {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(index::SCHEMA).unwrap();
@@ -388,9 +399,8 @@ fn check_alias_forecast(tool: &'static str, group: &str, model: &str, expected: 
     {
         if priced
         {
-            let prices = Pricing::bundled();
-            assert_eq!(index::reprice(&db, &prices).unwrap(), 1);
-            assert_eq!(index::reprice(&db, &prices).unwrap(), 0);
+            assert_eq!(index::reprice(&db, prices).unwrap(), 1);
+            assert_eq!(index::reprice(&db, prices).unwrap(), 0);
         }
         let data = Ledger::load(&db, &provider, T + 1).unwrap().unwrap();
         for selected in &windows

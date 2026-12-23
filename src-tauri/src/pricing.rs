@@ -10,7 +10,7 @@ mod aliases;
 const SNAPSHOT: &str = include_str!("../resources/pricing-litellm.json");
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 // Bump when lookup rules change independently of the downloaded rates.
-const ALIAS_VERSION: u32 = 2;
+const ALIAS_VERSION: u32 = 3;
 
 #[derive(Deserialize, Serialize)]
 pub struct Pricing
@@ -264,6 +264,32 @@ mod tests
         fs::remove_file(path).unwrap();
         fs::remove_dir(root.join("cache")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn helium_uses_the_published_name_only_when_the_versioned_quote_is_unambiguous()
+    {
+        // Antigravity kept the versioned name after LiteLLM dropped gemini-4-helium-eap.
+        let cached = Pricing::parse(br#"{"timestamp":100,"alias_version":2,"data":{
+            "gemini/gemini-helium":{"input_cost_per_token":0.1}
+        }}"#).unwrap();
+        let one = TokenCounts { input: Some(1), ..Default::default() };
+        assert_eq!(cached.request_cost("google", "gemini-4-helium", one), (Some(0.1), false));
+        assert!(cached.cache_upgraded);
+        assert!(cached.data["gemini/gemini-4-helium"] == cached.data["gemini/gemini-helium"]);
+        assert_eq!(cached.request_cost("gemini", "gemini-5-helium", one), (None, true));
+        assert_eq!(cached.request_cost("openai", "gemini-4-helium", one), (None, true));
+
+        let conflict = Pricing::parse(br#"{"timestamp":101,"data":{
+            "gemini/gemini-helium":{"input_cost_per_token":0.1},
+            "gemini/gemini-4-helium-eap":{"input_cost_per_token":0.2}
+        }}"#).unwrap();
+        assert_eq!(conflict.request_cost("gemini", "gemini-4-helium", one), (None, true));
+        let exact = Pricing::parse(br#"{"timestamp":102,"data":{
+            "gemini/gemini-helium":{"input_cost_per_token":0.1},
+            "gemini/gemini-4-helium":{"input_cost_per_token":0.3}
+        }}"#).unwrap();
+        assert_eq!(exact.request_cost("gemini", "gemini-4-helium", one), (Some(0.3), false));
     }
 
     #[test]
